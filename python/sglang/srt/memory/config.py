@@ -65,8 +65,9 @@ def memory_server_enabled(model_config: Any) -> bool:
         import memt_sglang  # noqa: F401
     except ImportError as error:
         raise RuntimeError(
-            "The HF config declares matrix memory but memt_sglang is not installed; "
-            "install the MemT inference package (read-only dependency)"
+            "The HF config declares matrix memory but the memory runtime is "
+            "missing: expected the bundled memt_sglang package next to sglang "
+            "(python/memt_sglang), or an installed copy"
         ) from error
     return True
 

@@ -112,6 +112,11 @@ Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `
 
 ## 5. 运行方式（Linux + GPU）
 
+**只需安装/启动 SGLang**，不再需要 `pip install memt-sglang`，也不需要单独启动 MemT 服务：
+运行时已随 SGLang 一起分发在 `python/memt_sglang/`（上游 `MemT-1.0-main/inference/memt_sglang`
+的原样副本，未做任何改动，便于日后整体同步）。`python/pyproject.toml` 的
+`[tool.setuptools.packages.find]` 会自动把它打进 wheel。
+
 ```bash
 export MEMT_ACCEPTANCE_MODEL=/path/to/memt-model          # 必填，缺省则 skip
 export MEMT_ACCEPTANCE_SNAPSHOT_IDENTITY=...              # 用快照断言时需要
@@ -168,5 +173,6 @@ pytest sglang-0.5.16/test/memt -v
 | `test/memt/*` | T1–T8 + fixture + 审计断言（T4 逐轮前后对比、T6 TTL 审计、T8 版本严格相等） |
 | `test/registered/unit/memory/*` | 新增 11 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控、admission 版本记录、fence 范围含 grammar 队列） |
 | `MEMT_ACCEPTANCE_REPORT.md` | 本报告，已随代码提交到 `sglangtrae` |
+| `python/memt_sglang/` | 新增：MemT 推理运行时的**原样副本**（118 个源文件 + `_vendor/fla`），使 SGLang 独立启动；不含 MemT 的独立服务入口 |
 
 未触碰 `main`，未修改 MemT 源码，未做无关重构。
