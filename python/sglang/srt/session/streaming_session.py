@@ -568,6 +568,8 @@ class StreamingSession(BasePrefixCache):
         alloc/free paths (same convention as the sibling ``session_held_*``
         accessors).
         """
+        from sglang.srt.memory.counts import count_buffer_slots, count_index_slots
+
         total = 0
         for slot in self.slots.values():
             in_batch = (
@@ -575,10 +577,13 @@ class StreamingSession(BasePrefixCache):
             )
             if in_batch:
                 continue
-            if slot.mamba_pool_idx is not None:
-                total += slot.mamba_pool_idx.numel()
-            if slot.mamba_ping_pong_track_buffer is not None:
-                total += slot.mamba_ping_pong_track_buffer.numel()
+            total += count_index_slots(slot.mamba_pool_idx)
+            # A lazy buffer keeps -1 in the entries it never allocated; counting
+            # elements would report capacity instead of occupancy.
+            total += count_buffer_slots(
+                slot.mamba_ping_pong_track_buffer,
+                getattr(self.req_to_token_pool, "enable_mamba_extra_buffer_lazy", False),
+            )
         return total
 
     def _free_slot_mamba(self, slot: SessionSlot) -> None:

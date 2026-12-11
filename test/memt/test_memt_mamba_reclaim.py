@@ -41,11 +41,12 @@ def assert_conserved(state: dict) -> None:
 
 
 def test_t4_aborted_commits_do_not_accumulate_state(server, client, session, begin):
-    """T4: abort releases the candidate; no slot is left unowned."""
+    """T4: abort returns the candidate's slots, cycle after cycle."""
     before = audit(server)
     assert_conserved(before)
 
     for cycle in range(5):
+        snapshot = audit(server)["mamba"]
         lease, _ = begin(session, f"{TURN_B} cycle {cycle}")
         client.control(session, "recover", lease=lease)
         client.control(session, "release", lease=lease)
@@ -58,11 +59,15 @@ def test_t4_aborted_commits_do_not_accumulate_state(server, client, session, beg
 
         state = audit(server)
         assert_conserved(state)
+        # Conservation alone would also hold if a stale slot stayed parked in
+        # the session, so the counts themselves must come back unchanged.
+        assert state["mamba"]["session_slots"] == snapshot["session_slots"], (
+            f"cycle {cycle} leaked a session slot"
+        )
+        assert state["mamba"]["req_slots"] == 0
+        assert state["mamba"]["in_use"] == state["mamba"]["session_slots"]
         assert session not in state["sessions"]["pending_commit"]
         assert session not in state["sessions"]["publishing"]
-
-    after = audit(server)["mamba"]
-    assert after["in_use"] == after["session_slots"] + after["req_slots"]
 
 
 def test_t7_two_sessions_never_share_state(client, session, begin):

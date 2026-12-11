@@ -30,11 +30,15 @@ def test_t8_publish_is_visible_on_every_rank(dp_client, dp_server):
         ranks = audit_ranks(dp_server)
         owners = [rank for rank in ranks if session in rank["sessions"]["attached"]]
         assert len(owners) == 1, "memory state must live on exactly one rank"
-        # The publish echo invalidates KV on every other rank, so none of them
-        # may still hold rows built before the publish.
+        expected = owners[0]["sessions"]["published"][session]
+        assert expected >= 1
+        # The publish echo must converge every rank on the owner's version: a
+        # rank behind by any amount still holds rows built before the publish,
+        # and the client would already have been told the publish succeeded.
         for rank in ranks:
-            assert rank["sessions"]["published"].get(session, 0) >= 1, (
-                f"rank {rank['rank']} never applied the publish"
+            applied = rank["sessions"]["published"].get(session, 0)
+            assert applied == expected, (
+                f"rank {rank['rank']} applied version {applied}, expected {expected}"
             )
 
         # The HTTP layer may route each request to a different rank; every one

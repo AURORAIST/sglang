@@ -20,23 +20,27 @@ T4/T6 需要的"Alloc/Free 计数、当前已分配、Session 持有、Request �
 实现走已有的 `GetInternalStateReq` 通道，使用独立前缀 `memt-audit-v1:`，**不进入 MemT 的
 `worker_control`**，因此没有任何 MemT 侧改动。
 
-响应（每个 DP rank 一份）：
+响应（每个 DP rank 一份，需要 `x-memt-audit-token`，与服务端 `MEMT_AUDIT_TOKEN` 一致；
+未设置该环境变量时路由不存在）：
 
 ```json
 {"ranks": [{
   "rank": 0,
   "sessions": {"attached": ["s1"], "published": {"s1": 1},
                "pending_commit": [], "publishing": []},
-  "kv":    {"total": 65536, "available": 61000},
+  "kv":    {"total": 65536, "available": 61000, "in_use": 4536,
+            "session_tokens": 3072, "req_tokens": 0, "cache_tokens": 0,
+            "unknown_tokens": 1464},
   "mamba": {"total": 512, "available": 500, "in_use": 12,
             "session_slots": 8, "req_slots": 4}
 }]}
 ```
 
 守恒式（测试直接断言）：`mamba.in_use == mamba.session_slots + mamba.req_slots`。
-`session_slots` 来自 `StreamingSession.session_held_mamba_slots(active_pool_idxs)`，
-`req_slots` 来自 running batch 里 req 持有的 `mamba_pool_idx` 与 ping-pong buffer。
-两者按 `active_pool_idxs` 划分，因此同一 slot 不会被两侧重复计数。
+KV 侧给出归属分解 `session_tokens / req_tokens / cache_tokens / unknown_tokens`：
+启用 radix 共享时 `cache_tokens` 与 `unknown_tokens` 返回 `null`（无法归属就不声称守恒）。
+Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `req_slots`
+现在都按 `(buffer != -1)` 计数，与 `_free_slot_mamba` 的释放口径一致（[counts.py](file:///d:/code/%E5%A4%A7%E6%A8%A1%E5%9E%8B/1211/sglang-0.5.16/python/sglang/srt/memory/counts.py)）。
 
 ### 2.2 Publish 的跨 rank 一致性（回声 + 完成屏障）
 
@@ -46,13 +50,16 @@ T4/T6 需要的"Alloc/Free 计数、当前已分配、Session 持有、Request �
 
 实现：
 
-1. 每个 rank 维护 `published[session_id]` 计数，`note_publish`（本 rank publish）与
-   `echo_publish`（他 rank 广播）都 +1，并把新版本写进 streaming cache 的 `memory_versions`；
-   旧 slot 在 `find_active_slot` 版本不符时被 `discard_slot` 回收。
-2. tokenizer 侧拦截 publish 的成功回执：向其余所有 rank 发送 `publish_echo` 并 **await 全部 ack**，
-   之后才把回执交给 MemT 的 channel。也就是说客户端收到 publish 成功时，所有 rank 的旧 KV 都已失效。
-3. 回声失败只记录日志、不放行：publish 本身已经成功，失败方向是"某 rank 仍持旧 KV"，
-   该 rank 的自身门控仍会拒绝请求，不会读到旧状态。
+1. 每个 rank 维护 `published[session_id]` 计数。publish 成功后 `execute_control` 把
+   `published_version` 放进回执；`echo_publish(session, version)` 取 `max(本地, 目标)`，
+   单调不回退，并把新版本写进 streaming cache 的 `memory_versions`，旧 slot 随即被
+   `discard_slot` 回收。
+2. tokenizer 侧拦截 publish 成功的回执：**不再 `create_task` 后立刻交付**，而是交给
+   `_echo_and_confirm`，逐个 rank 发 `publish_echo` 并**校验返回版本 == 目标版本**，
+   全部通过后才 `channel.receive(message)`。
+3. 任一 rank 超时/异常/版本不一致：回执改为 `ok=False`（`error="publish echo failed: ..."`），
+   publish **不报告为成功**，会话门控保持阻塞，等客户端重试 publish 或 abort。
+4. 单 DP rank 时循环为空，不产生额外等待；同一 rid 只交付一次（交付在 `finally`）。
 
 这不是"publish 前置屏障"——前置屏障会在 MemT 按 rank 顺序下发时死锁，已避免。
 
@@ -62,9 +69,12 @@ T4/T6 需要的"Alloc/Free 计数、当前已分配、Session 持有、Request �
 | --- | --- | --- |
 | A | `retire` 的 fence 失败只记日志，可能放行下一轮 | **已修**：commit 类失败进入 `pending_commit`（fail closed），单测覆盖 |
 | B | 失效 slot 覆盖前未回收 KV/Mamba/tree lock | **已修**：`discard_slot` + `_reclaim_stale_slot`；双释放由基线 `free_mamba_cache` 的断言兜底；真实性由 T4/T5/T6 取证（未运行） |
-| C | DP 跨 rank publish 无屏障 | **已修**：回声 + 完成屏障、per-rank `published` 计数；由 T8 取证（未运行） |
+| C | DP 跨 rank publish 无屏障 | **已修**：回声 + 完成屏障 + 版本一致性校验、per-rank `published` 计数；由 T8 取证（未运行） |
 | D | 控制面 `create` 建会话不经过 `open_session`，记忆态未挂载 | **已修**：`on_session_opened` 对称钩子，单测覆盖 |
-| E | 原生 Session 已建、记忆 attach 失败时会留下"有原生无记忆"的半成品会话 | **已修**：钩子改为失败即抛，`SessionController.open` 捕获后删除已建会话并返回 `success=False`；`attach` 另对"create 回执丢失"做 best-effort `close` 回滚。单测 `test_attach_failure_propagates_so_the_open_can_roll_back` |
+| E | 原生 Session 已建、记忆 attach 失败时会留下"有原生无记忆"的半成品会话 | **已修**：钩子改为失败即抛，`SessionController.open` 捕获后删除已建会话并返回 `success=False`；`attach` 另对"create 回执丢失"做 best-effort `close` 回滚 |
+| F | publish 回声用 `create_task` 启动后立即交付回执，屏障实际不存在 | **已修**：回执由 `_echo_and_confirm` 在全部 rank 确认后交付，失败则 `ok=False` |
+| G | `memt-audit-v1:` 未进入 `dispatch_memory_control`，审计请求落到普通分支 | **已修**：`routes_memory_control()` 同时识别两种前缀，`dispatch_control` 内再分流 |
+| H | Lazy Mamba 的 `-1` 被当成已分配 slot，审计虚高 | **已修**：`counts.count_buffer_slots` 统一按 `(buffer != -1)` 计数，与释放路径同口径；单测覆盖三种 buffer 状态 |
 
 ## 4. 验收用例与判定条件
 
@@ -73,11 +83,11 @@ T4/T6 需要的"Alloc/Free 计数、当前已分配、Session 持有、Request �
 | T1 | `test_memt_session_lifecycle.py` | 连续两轮 query 成功；`has_memory`；`kv.resident` 且 `cached_tokens > 0` | 未运行 |
 | T2 | `test_memt_commit_publish.py` | commit 后 query 被拒（"not published"）；publish 后成功 | 未运行 |
 | T3 | `test_memt_commit_publish.py` | abort 后 `has_memory`/`transaction` 不变，无需 publish 即可读 | 未运行 |
-| T4 | `test_memt_mamba_reclaim.py` | 5 轮 abort 后事务 IDLE、可读、`in_use == session + req`、`pending_commit` 空 | 未运行 |
+| T4 | `test_memt_mamba_reclaim.py` | 5 轮 abort：事务 IDLE、可读、守恒、`session_slots` 与轮初**完全相等**、`req_slots == 0`、门控为空 | 未运行 |
 | T5 | `test_memt_commit_publish.py` | publish 后 `kv.cached_tokens == 0`、`resident == False`；重建后 > 0 | 未运行 |
-| T6 | `test_memt_session_lifecycle.py` | close/评 reap 后 `attached` 不含该会话、`mamba.available` 回到基线、守恒成立 | 未运行 |
+| T6 | `test_memt_session_lifecycle.py` | close 与 TTL reap 后：`attached`/`published` 均不含该会话、`mamba.available` 回基线、守恒成立 | 未运行 |
 | T7 | `test_memt_mamba_reclaim.py` | 两会话事务号/`req_pool_idx` 不同，互跑后各自状态保持 | 未运行 |
-| T8 | `test_memt_dp_consistency.py` | 恰好一个 rank 持有 memory；**所有 rank** 的 `published[session] ≥ 1`；6 次 query 全成功；未 publish 时 4/4 被拒 | 未运行（需 ≥2 GPU） |
+| T8 | `test_memt_dp_consistency.py` | 恰好一个 rank 持有 memory；所有 rank 的 `published[session]` **严格等于** owner 版本；6 次 query 全成功；未 publish 时 4/4 被拒 | 未运行（需 ≥2 GPU） |
 
 ## 5. 运行方式（Linux + GPU）
 
@@ -87,6 +97,7 @@ export MEMT_ACCEPTANCE_SNAPSHOT_IDENTITY=...              # 用快照断言时�
 export MEMT_ACCEPTANCE_MEMORY_ENCODING=qwen-text-raw-v1
 export MEMT_ACCEPTANCE_DP=1                               # T8 需要 ≥2 GPU
 export MEMT_ACCEPTANCE_MEM_FRACTION=0.6
+export MEMT_AUDIT_TOKEN=memt-acceptance                    # 审计端点开关（未设则路由不存在）
 
 pytest sglang-0.5.16/test/memt -v
 ```
@@ -106,20 +117,22 @@ pytest sglang-0.5.16/test/memt -v
 3. **`kv.available` 不是严格守恒**：分页 allocator 会保留整页，回收后 `available` 可能以页为单位变化，
    所以 T5/T6 断言"回到基线 + 守恒"，而不是逐 token 相等。
 4. **CUDA Graph slot 所有权、混批隔离**未单独取证，只由 T4/T7 的守恒与会话级结论间接覆盖。
-5. **publish 回声超时**（60s）只告警不阻断；若某 rank 在窗口内失联，该 rank 的旧 KV 只能靠
-   自身门控阻止被读，不会导致读到旧状态，但会留下待回收资源直到会话关闭。
+5. **回声失败会让 publish 失败，但状态由客户端决定**：`publish` 已在本 rank 成功、回声失败时，
+   回执为 `ok=False`，会话仍阻塞；客户端应重试 publish（幂等回声）或 abort。SGLang 不做自动回滚。
 
 ## 7. 本阶段改动清单
 
 | 文件 | 改动 |
 | --- | --- |
-| `srt/memory/mount.py` | fail-closed retirement、`on_native_opened`、`published` 计数、`echo_publish`、`audit` |
-| `srt/memory/control.py` | `AUDIT_PREFIX`、`audit_state`、`publish_echo`、`call_rank`、`/memt/audit` 路由、回声屏障 |
-| `srt/session/session_controller.py` | `on_session_opened` 观察钩子；钩子失败时删除已建会话并返回 `success=False` |
+| `srt/memory/mount.py` | fail-closed retirement、`on_native_opened`、`published` 计数、`echo_publish(version)`、`audit` |
+| `srt/memory/counts.py` | 新增：slot 计数规则的唯一来源（Lazy `-1` 与普通 buffer 同口径） |
+| `srt/memory/control.py` | `AUDIT_PREFIX` 路由、`audit_state`（KV 归属分解）、`publish_echo`、`call_rank`、publish 版本屏障、`/memt/audit`（token 保护） |
+| `srt/session/session_controller.py` | `on_session_opened` 钩子；钩子失败时删除已建会话并返回 `success=False` |
+| `srt/session/streaming_session.py` | `session_held_mamba_slots` 按 `counts` 规则计数 |
 | `srt/entrypoints/http_server.py` | 挂载时传入 tokenizer manager |
-| `srt/managers/scheduler.py` | 接线 `on_session_opened` |
-| `test/memt/*` | T1–T8 + fixture + 审计断言 |
-| `test/registered/unit/memory/*` | 新增 5 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚） |
+| `srt/managers/scheduler.py` | 接线 `on_session_opened`；`dispatch_memory_control` 接受两种前缀 |
+| `test/memt/*` | T1–T8 + fixture + 审计断言（T4 逐轮前后对比、T6 TTL 审计、T8 版本严格相等） |
+| `test/registered/unit/memory/*` | 新增 7 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由） |
 | `MEMT_ACCEPTANCE_REPORT.md` | 本报告，已随代码提交到 `sglangtrae` |
 
 未触碰 `main`，未修改 MemT 源码，未做无关重构。

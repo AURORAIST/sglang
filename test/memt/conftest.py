@@ -39,6 +39,10 @@ REQUIRED_FLAGS = (
     "-1",
 )
 
+# The audit endpoint is off unless a token is configured; it exposes session
+# identifiers and pool internals, so a serving deployment must not have it.
+AUDIT_TOKEN = os.environ.get("MEMT_AUDIT_TOKEN", "memt-acceptance")
+
 
 def _free_port() -> int:
     with socket.socket() as probe:
@@ -46,8 +50,9 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-def _get(base_url: str, path: str):
-    with urllib.request.urlopen(base_url + path, timeout=30) as response:
+def _get(base_url: str, path: str, headers: dict | None = None):
+    request = urllib.request.Request(base_url + path, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
 
 
@@ -99,6 +104,7 @@ def _launch(tmp_path, *, extra_flags=(), timeout=1800.0) -> Server:
     env = os.environ.copy()
     env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models"
     env["MEMT_STATE_DIRECTORY"] = str(tmp_path / "state")
+    env["MEMT_AUDIT_TOKEN"] = AUDIT_TOKEN
     if MEMORY_ENCODING:
         env["MEMT_MEMORY_ENCODING"] = MEMORY_ENCODING
     if SNAPSHOT_IDENTITY:
@@ -186,7 +192,9 @@ def status(client, session_id: str) -> dict:
 
 def audit_ranks(server: Server) -> list[dict]:
     """Per-rank allocator and session accounting (read-only endpoint)."""
-    payload = _get(server.base_url, "/memt/audit")
+    payload = _get(
+        server.base_url, "/memt/audit", {"x-memt-audit-token": AUDIT_TOKEN}
+    )
     return payload["ranks"]
 
 

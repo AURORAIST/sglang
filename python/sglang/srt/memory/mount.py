@@ -172,20 +172,22 @@ class SessionMemory:
             self.versions[session_id] = version
         return version if session_id in self.versions else None
 
-    def echo_publish(self, session_id: str) -> Optional[int]:
+    def echo_publish(self, session_id: str, version: Optional[int] = None) -> int:
         """Apply a publish that happened on the rank that owns the session.
 
         Every rank keeps its own streaming slots, so a rank that served KV for
-        this session must invalidate them too. Nothing is published here: the
-        memory state lives on one rank, only the KV invalidation is replicated.
+        this session must invalidate them too. The version is the owner's, so
+        all ranks converge on the same number; nothing is published here,
+        because the memory state lives on one rank only.
         """
+        current = self.published.get(session_id, 0)
         if session_id in self.publishing:
-            return None
+            return current
         self.pending_commit.discard(session_id)
-        self.published[session_id] = self.published.get(session_id, 0) + 1
-        version = self.published[session_id]
-        self._stamp_version(session_id, version)
-        return version
+        target = max(current, int(version) if version is not None else current + 1)
+        self.published[session_id] = target
+        self._stamp_version(session_id, target)
+        return target
 
     # -- control window (shared by every entry point) --
 

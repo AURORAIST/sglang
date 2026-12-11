@@ -84,6 +84,14 @@ def test_t6_close_and_ttl_release_everything(server, client, session):
     else:
         pytest.fail("the reaped session still has memory state")
 
+    reaped_audit = audit(server)
+    assert reaped not in reaped_audit["sessions"]["attached"]
+    assert reaped not in reaped_audit["sessions"]["published"]
+    if reaped_audit.get("mamba"):
+        assert reaped_audit["mamba"]["in_use"] == (
+            reaped_audit["mamba"]["session_slots"] + reaped_audit["mamba"]["req_slots"]
+        )
+
     with pytest.raises(Exception):
         # The native session is gone too, so it cannot be resumed.
         _post(

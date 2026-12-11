@@ -48,6 +48,11 @@ def is_audit_rid(rid: Optional[str]) -> bool:
     return bool(rid) and rid.startswith(AUDIT_PREFIX)
 
 
+def routes_memory_control(rid: Optional[str]) -> bool:
+    """Both prefixes are answered by ``dispatch_control``; nothing else is."""
+    return is_control_rid(rid) or is_audit_rid(rid)
+
+
 def audit_state(scheduler: Any) -> dict:
     """Read-only accounting of every pool a session can hold.
 
@@ -60,9 +65,30 @@ def audit_state(scheduler: Any) -> dict:
 
     kv_allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
     if kv_allocator is not None:
+        total = getattr(kv_allocator, "size", None)
+        available = kv_allocator.available_size()
+        in_use = None if total is None else total - available
+        active = _active_pool_idxs(scheduler)
+        session_tokens = _cache_tokens(scheduler, active)
+        req_tokens = _req_kv_tokens(scheduler)
+        # Radix sharing is disabled for memory models; if it is not, tokens can
+        # legitimately be held by the cache and cannot be attributed here.
+        cache_tokens = (
+            0 if getattr(scheduler.server_args, "disable_radix_cache", False) else None
+        )
+        attributable = (
+            None
+            if in_use is None or session_tokens is None or cache_tokens is None
+            else session_tokens + req_tokens + cache_tokens
+        )
         state["kv"] = {
-            "total": getattr(kv_allocator, "size", None),
-            "available": kv_allocator.available_size(),
+            "total": total,
+            "available": available,
+            "in_use": in_use,
+            "session_tokens": session_tokens,
+            "req_tokens": req_tokens,
+            "cache_tokens": cache_tokens,
+            "unknown_tokens": None if attributable is None else in_use - attributable,
         }
 
     mamba = getattr(getattr(scheduler, "req_to_token_pool", None), "mamba_allocator", None)
@@ -90,22 +116,43 @@ def _active_pool_idxs(scheduler: Any) -> set:
 
 
 def _cache_count(scheduler: Any, active: set) -> Optional[int]:
-    cache = getattr(scheduler, "tree_cache", None)
-    if not hasattr(cache, "session_held_mamba_slots"):
-        cache = getattr(cache, "session", None)
-    counter = getattr(cache, "session_held_mamba_slots", None)
+    counter = _cache_accessor(scheduler, "session_held_mamba_slots")
     return None if counter is None else counter(active)
 
 
+def _cache_tokens(scheduler: Any, active: set) -> Optional[int]:
+    counter = _cache_accessor(scheduler, "session_held_tokens")
+    return None if counter is None else counter(active)
+
+
+def _cache_accessor(scheduler: Any, name: str):
+    cache = getattr(scheduler, "tree_cache", None)
+    if not hasattr(cache, name):
+        cache = getattr(cache, "session", None)
+    return getattr(cache, name, None)
+
+
+def _req_kv_tokens(scheduler: Any) -> int:
+    return sum(
+        int(getattr(getattr(req, "kv", None), "kv_allocated_len", 0) or 0)
+        for req in getattr(getattr(scheduler, "running_batch", None), "reqs", ())
+    )
+
+
 def _req_mamba_slots(scheduler: Any) -> int:
+    from sglang.srt.memory.counts import count_buffer_slots, count_index_slots
+
+    lazy = getattr(
+        getattr(scheduler, "req_to_token_pool", None),
+        "enable_mamba_extra_buffer_lazy",
+        False,
+    )
     total = 0
     for req in getattr(getattr(scheduler, "running_batch", None), "reqs", ()):
-        index = getattr(req, "mamba_pool_idx", None)
-        if index is not None:
-            total += index.numel()
-        buffer = getattr(req, "mamba_ping_pong_track_buffer", None)
-        if buffer is not None:
-            total += buffer.numel()
+        total += count_index_slots(getattr(req, "mamba_pool_idx", None))
+        total += count_buffer_slots(
+            getattr(req, "mamba_ping_pong_track_buffer", None), lazy
+        )
     return total
 
 
@@ -150,9 +197,10 @@ def _run_audit(scheduler: Any, envelope: dict) -> Any:
         return audit_state(scheduler)
     if action == "publish_echo":
         memory = getattr(scheduler, "memory", None)
+        version = envelope.get("version")
         if memory is None:
-            return {"version": None}
-        return {"version": memory.echo_publish(envelope["session"])}
+            return {"version": int(version or 0)}
+        return {"version": memory.echo_publish(envelope["session"], version)}
     raise ValueError(f"Unknown memory audit action {action!r}")
 
 
@@ -186,16 +234,23 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
         stream.synchronize()
         context = torch.cuda.stream(stream)
     ok = False
+    result: Any = None
     try:
         with context:
             result = worker_control(scheduler, envelope)
         ok = True
-        return result
     finally:
         if stream is not None:
             stream.synchronize()
         if memory is not None:
             memory.after_control(envelope, ok)
+    if ok and memory is not None and envelope.get("action") == "publish":
+        # The barrier needs the version this rank reached, so the other ranks
+        # can be required to reach the same one instead of "at least one".
+        version = memory.published.get(envelope["session"])
+        if version is not None and isinstance(result, dict):
+            result = {**result, "published_version": version}
+    return result
 
 
 def install_tokenizer_control(manager: Any) -> Any:
@@ -209,6 +264,7 @@ def install_tokenizer_control(manager: Any) -> Any:
     channel = ControlChannel(manager)
     manager.memt_control = channel
     manager.memt_audit_pending = {}
+    manager.memt_pending_barriers = set()
     original = manager._result_dispatcher
 
     def dispatch(message: Any) -> Any:
@@ -219,7 +275,10 @@ def install_tokenizer_control(manager: Any) -> Any:
                 future.set_result(message.internal_state)
             return None
         if isinstance(message, GetInternalStateReqOutput) and is_control_rid(rid):
-            _echo_publish(manager, rid, message)
+            if _is_publish_reply(rid, message):
+                # Delivered by the barrier once every rank confirmed, never here.
+                _barrier_publish(manager, rid, message, channel)
+                return None
             return channel.receive(message)
         return original(message)
 
@@ -254,41 +313,70 @@ async def call_rank(manager: Any, rank: int, action: str, **payload) -> Any:
     return state["result"]
 
 
-def _echo_publish(manager: Any, rid: str, message: Any) -> None:
-    """Invalidate the other ranks' KV after a rank publishes.
-
-    A session's memory lives on one rank, but streaming slots can exist on any
-    rank that served a turn for it. The publish reply is only handed back once
-    every other rank has applied the invalidation, so a client that publishes
-    cannot observe a rank still holding rows built before the publish.
-    """
+def _is_publish_reply(rid: str, message: Any) -> bool:
     state = getattr(message, "internal_state", None) or {}
     if not state.get("ok"):
-        return
+        return False
     try:
         envelope = json.loads(rid[len(control_prefix()) :])
     except ValueError:
-        return
-    if envelope.get("action") != "publish":
-        return
+        return False
+    return envelope.get("action") == "publish"
+
+
+def _barrier_publish(manager: Any, rid: str, message: Any, channel: Any) -> None:
+    """Hold the publish reply until every other rank applied the invalidation.
+
+    A session's memory lives on one rank, but streaming slots can exist on any
+    rank that served a turn for it. Handing the reply back immediately would let
+    a client start the next turn while another rank still holds rows built
+    before the publish, so the reply is delivered by ``_echo_and_confirm`` only
+    after every rank reports the published version.
+    """
+    envelope = json.loads(rid[len(control_prefix()) :])
+    target = int((message.internal_state.get("result") or {}).get("published_version") or 0)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # no loop: nothing can be awaiting this reply
+        channel.receive(message)
         return
-    loop.create_task(_echo_all(manager, envelope["session"], envelope["rank"]))
+    task = loop.create_task(
+        _echo_and_confirm(manager, envelope, message, channel, target)
+    )
+    manager.memt_pending_barriers.add(task)
+    task.add_done_callback(manager.memt_pending_barriers.discard)
 
 
-async def _echo_all(manager: Any, session: str, published_rank: int) -> None:
+async def _echo_and_confirm(
+    manager: Any, envelope: dict, message: Any, channel: Any, target: int
+) -> None:
+    session = envelope["session"]
     dp_size = int(getattr(manager.server_args, "dp_size", 1) or 1)
-    for rank in range(dp_size):
-        if rank == published_rank:
-            continue
-        try:
-            await call_rank(manager, rank, "publish_echo", session=session)
-        except Exception as error:
-            logger.warning(
-                "Publish echo to rank %s failed for %s: %s", rank, session, error
+    try:
+        for rank in range(dp_size):
+            if rank == envelope["rank"]:
+                continue
+            result = await call_rank(
+                manager, rank, "publish_echo", session=session, version=target
             )
+            applied = int((result or {}).get("version") or 0)
+            if applied != target:
+                raise RuntimeError(
+                    f"rank {rank} applied version {applied}, expected {target}"
+                )
+    except BaseException as error:
+        # A rank that did not confirm may still hold pre-publish rows: the
+        # publish must not be reported as globally successful.
+        state = dict(getattr(message, "internal_state", None) or {})
+        state.update(
+            ok=False,
+            error=f"publish echo failed: {error}",
+            error_type="SessionError",
+        )
+        message.internal_state = state
+        logger.warning("Publish barrier failed for %s: %s", session, error)
+    finally:
+        channel.receive(message)
 
 
 def memory_identity(model_config: Any, server_args: Any) -> dict:
@@ -350,13 +438,23 @@ def install_http_routes(
 def _install_audit_route(app: Any, manager: Any, dp_size: int) -> None:
     """Expose the per-rank resource accounting acceptance tests need.
 
-    Read-only: it reports what the allocators and the session owners already
-    know, and never mutates state.
+    Read-only, and absent unless ``MEMT_AUDIT_TOKEN`` is set: it reveals session
+    identifiers and pool internals, so it must not be reachable on a normal
+    serving deployment. Clients must send the token in ``x-memt-audit-token``.
     """
+    token = os.environ.get("MEMT_AUDIT_TOKEN")
+    if not token:
+        return
     if any(getattr(route, "path", None) == "/memt/audit" for route in app.routes):
         return
 
-    async def audit() -> dict:
-        return {"ranks": [await call_rank(manager, rank, "audit") for rank in range(dp_size)]}
+    async def audit(request: Any) -> dict:
+        from fastapi import HTTPException
+
+        if request.headers.get("x-memt-audit-token") != token:
+            raise HTTPException(status_code=404)
+        return {
+            "ranks": [await call_rank(manager, rank, "audit") for rank in range(dp_size)]
+        }
 
     app.add_api_route("/memt/audit", audit, methods=["GET"])

@@ -4461,9 +4461,9 @@ class Scheduler(
         return SessionMemory(self, runtime)
 
     def dispatch_memory_control(self, recv_req: GetInternalStateReq):
-        from sglang.srt.memory.control import dispatch_control, is_control_rid
+        from sglang.srt.memory.control import dispatch_control, routes_memory_control
 
-        if not is_control_rid(recv_req.rid):
+        if not routes_memory_control(recv_req.rid):
             return None
         return dispatch_control(self, recv_req)
 
