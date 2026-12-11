@@ -4,7 +4,6 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import asdict
-from pathlib import Path
 
 from sglang.srt.models.memt.common.hf_config import memt_model
 from sglang.srt.memory.runtime.config import RuntimeConfig
@@ -67,12 +66,6 @@ MODEL_SERVER_VALUES = {
         "kv_cache_dtype": ("auto", "fp8_e4m3"),
     },
 }
-DETERMINISTIC_SERVER_VALUES = {
-    "disable_custom_all_reduce": True,
-    "enforce_disable_flashinfer_allreduce_fusion": True,
-    "moe_a2a_backend": "none",
-    "enable_symm_mem": False,
-}
 
 
 def validate_model_config(config):
@@ -132,10 +125,8 @@ def validate_server_args(
     model,
     *,
     chunk_tokens,
-    model_path,
     runtime,
     config_file=None,
-    deterministic_communication=False,
     environment=None,
 ):
     """Validate all policy-relevant arguments once, before server construction."""
@@ -177,9 +168,15 @@ def validate_server_args(
     minimum_prefill = chunk_tokens
     if args.max_prefill_tokens < minimum_prefill:
         raise ValueError(f"max_prefill_tokens must be at least {minimum_prefill}")
-    if Path(args.model_path).expanduser().resolve() != Path(model_path).resolve():
-        raise ValueError("Engine model path differs from the validated config.json")
-    if json.loads(args.json_model_override_args) != {"memt_runtime": runtime}:
+    declared_override = json.loads(args.json_model_override_args or "{}")
+    if set(declared_override) - {"memt_runtime"}:
+        raise ValueError(
+            "Model structure must come from config.json; only memt_runtime may be overridden"
+        )
+    if (
+        "memt_runtime" in declared_override
+        and declared_override["memt_runtime"] != runtime
+    ):
         raise ValueError("Engine overrides differ from the validated runtime config")
     environment = os.environ if environment is None else environment
     if model == "memt-pro":
@@ -195,9 +192,3 @@ def validate_server_args(
         "",
     ):
         raise ValueError("SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES must be disabled")
-    if deterministic_communication:
-        for name, expected in DETERMINISTIC_SERVER_VALUES.items():
-            if getattr(args, name) != expected:
-                raise ValueError(
-                    f"Deterministic communication requires {name}={expected!r}"
-                )

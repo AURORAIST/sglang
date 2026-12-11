@@ -2692,7 +2692,9 @@ def launch_server(
     # Memory models must be launched under their own policy before any worker
     # exists, otherwise every worker would have to rediscover it.
     from sglang.srt.memory.config import apply_server_defaults
+    from sglang.srt.memory.startup import enforce_memory_startup
 
+    enforce_memory_startup(server_args)
     apply_server_defaults(server_args)
     # Launch subprocesses
     (

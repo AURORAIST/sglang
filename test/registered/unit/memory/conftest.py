@@ -20,7 +20,26 @@ from pathlib import Path
 MEMORY_DIR = (
     Path(__file__).resolve().parents[4] / "python" / "sglang" / "srt" / "memory"
 )
-MEMORY_MODULES = ("counts", "policy", "config", "host", "mount", "allocation", "control")
+MODELS_DIR = (
+    Path(__file__).resolve().parents[4]
+    / "python"
+    / "sglang"
+    / "srt"
+    / "models"
+    / "memt"
+    / "common"
+)
+MEMORY_MODULES = (
+    "counts",
+    "policy",
+    "config",
+    "host",
+    "mount",
+    "allocation",
+    "control",
+    "validation",
+    "startup",
+)
 
 
 def _stub_package(name: str) -> None:
@@ -42,6 +61,16 @@ def _load(name: str) -> types.ModuleType:
     return module
 
 
+def _load_path(full: str, path: Path) -> types.ModuleType:
+    if full in sys.modules:
+        return sys.modules[full]
+    spec = importlib.util.spec_from_file_location(full, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 for _package in (
     "sglang",
     "sglang.srt",
@@ -49,6 +78,16 @@ for _package in (
     "sglang.srt.managers",
 ):
     _stub_package(_package)
+
+# Startup validation imports the model identity table; that file only needs
+# ``collections.abc``, so load it by path instead of importing the model stack.
+for _package in (
+    "sglang.srt.models",
+    "sglang.srt.models.memt",
+    "sglang.srt.models.memt.common",
+):
+    _stub_package(_package)
+_load_path("sglang.srt.models.memt.common.hf_config", MODELS_DIR / "hf_config.py")
 
 # The runtime now lives in-tree as sglang.srt.memory.{protocol,runtime}, so the
 # stub package points at the real directory for those subpackages to resolve.
