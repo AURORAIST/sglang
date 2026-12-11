@@ -9,7 +9,7 @@
 | --- | --- |
 | 八条 GPU 验收（T1–T8） | **未运行** |
 | Linux + GPU 环境 | **不可用**：本机 Windows，`import sglang` 失败（POSIX `resource`） |
-| CPU 单测 `test/registered/unit/memory` | 48 passed（**不是**验收证据） |
+| CPU 单测 `test/registered/unit/memory` | 52 passed（**不是**验收证据） |
 | 验收测试可收集、可执行 | 是：`pytest test/memt -v`，缺环境时按原因 skip |
 
 ## 2. 本轮新增的两个能力
@@ -93,6 +93,8 @@ Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `
 | O | 跨版本分支只 `release_session`，未交接请求自身的 KV、未清请求引用、未收尾 session | **已修**：先把请求的 native 状态交给 slot（必要时先丢弃别人的 slot），`release_session` 只释放一次；随后 `_detach_native_state(req)`，并按终态调用 `finish_req` / `abort_req` |
 | P | `_record_admission` 直接取 `tree_cache`，嵌套 cache 下记录不到；终态请求的记录不清理 | **已修**：统一走 `_streaming_cache()`；`retire()` 的 finally 里 `_forget_admission(rid)`，覆盖 abort / 排队取消 |
 | Q | `_run_audit_control` 操作后缺少再次 `stream.synchronize()` | **已修**：与 `execute_control` 一致的前后同步，避免释放未排空就回 ACK |
+| R | Echo 的 fence 未覆盖 `scheduler.chunked_req`（它在所有 batch 之外） | **已修**：单独枚举并 abort；单测覆盖 running/last/waiting/chunked 与 PP microbatch |
+| S | PD Disaggregation 下 publish 门控无法覆盖跨 rank 转移队列 | **已明确拒绝**：`apply_server_defaults` 在启动期对记忆模型直接报错，而不是默认"没有这类请求" |
 
 ## 4. 验收用例与判定条件
 
@@ -123,6 +125,18 @@ pytest sglang-0.5.16/test/memt -v
 服务端固定参数：`--disable-radix-cache --enable-streaming-session --chunked-prefill-size -1`。
 `SGLANG_EXTERNAL_MODEL_PACKAGE`、`MEMT_STATE_DIRECTORY` 由 fixture 注入。
 
+启动期硬性拒绝（不是告警）：缺 `--disable-radix-cache`、以及任何 PD Disaggregation 配置。
+原因：publish 门控只覆盖本 rank 的请求，PD 会把请求交给别的 rank，门控无法覆盖转移队列。
+
+### 验证矩阵（必须分别执行，不能互相替代）
+
+| 运行环境 | 覆盖内容 |
+| --- | --- |
+| 单卡、无 overlap | T1–T7 |
+| 单卡 + `--enable-overlap-schedule` | T1–T7（`last_batch` 路径） |
+| `--dp-size 2` | T8 |
+| `--pp-size 2` | T1–T7（`running_mbs`/`mbs` 路径） |
+
 ## 6. 仍然存在的缺口（诚实列出）
 
 1. **没有 alloc/free 的累计调用次数**：`/memt/audit` 给的是总量与持有者
@@ -151,7 +165,7 @@ pytest sglang-0.5.16/test/memt -v
 | `srt/entrypoints/http_server.py` | 挂载时传入 tokenizer manager |
 | `srt/managers/scheduler.py` | 接线 `on_session_opened`；`dispatch_memory_control` 接受两种前缀 |
 | `test/memt/*` | T1–T8 + fixture + 审计断言（T4 逐轮前后对比、T6 TTL 审计、T8 版本严格相等） |
-| `test/registered/unit/memory/*` | 新增 9 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控、admission 版本记录） |
+| `test/registered/unit/memory/*` | 新增 10 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控、admission 版本记录、fence 范围） |
 | `MEMT_ACCEPTANCE_REPORT.md` | 本报告，已随代码提交到 `sglangtrae` |
 
 未触碰 `main`，未修改 MemT 源码，未做无关重构。

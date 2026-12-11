@@ -87,6 +87,17 @@ def apply_server_defaults(server_args: Any) -> bool:
             "A matrix memory server requires --disable-radix-cache: a shared "
             "prefix would outlive the memory state its KV rows were built from"
         )
+    disaggregation = getattr(server_args, "disaggregation_mode", None)
+    if disaggregation not in (None, "null", ""):
+        # Decode-side state is published on the rank that owns the session, but
+        # PD moves requests between ranks, so a publish could land on a rank
+        # that never sees the session again. Reject the configuration instead
+        # of serving it with a gate that cannot cover the transfer queues.
+        raise ValueError(
+            "A matrix memory server does not support PD disaggregation "
+            f"(disaggregation_mode={disaggregation!r}): the publish gate cannot "
+            "cover requests handed to another rank"
+        )
     if getattr(server_args, "chunked_prefill_size", -1) not in (-1, None):
         logger.warning(
             "Matrix memory commits are one complete prefill; chunked prefill is disabled"

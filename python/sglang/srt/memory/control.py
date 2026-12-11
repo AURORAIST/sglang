@@ -264,6 +264,16 @@ def _fence_session_requests(scheduler: Any, session: str) -> list:
         if getattr(getattr(req, "session", None), "session_id", None) == session:
             if not req.finished() and req.rid not in rids:
                 rids.append(req.rid)
+    # A chunked prefill is held outside every batch by the scheduler itself, so
+    # it is invisible to the enumeration above.
+    chunked = getattr(scheduler, "chunked_req", None)
+    if (
+        chunked is not None
+        and not chunked.finished()
+        and getattr(getattr(chunked, "session", None), "session_id", None) == session
+        and chunked.rid not in rids
+    ):
+        rids.append(chunked.rid)
     for rid in rids:
         scheduler.abort_request(AbortReq(rid=rid))
     return rids
