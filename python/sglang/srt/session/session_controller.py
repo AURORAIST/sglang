@@ -736,6 +736,50 @@ class SessionController:
             logger, f"Session closed: {session_id} (active={len(self.sessions)})"
         )
 
+    def reset_state(self, session_id: str) -> None:
+        """Release a session's retained inference state without closing identity.
+
+        Unlike close(), reset keeps the Session object registered so an external
+        memory runtime can publish a new memory version and continue using the
+        same logical session. It is safe only after all native readers retire.
+        """
+        session = self.sessions.get(session_id)
+        if session is None:
+            raise KeyError(f"Unknown session: {session_id}")
+        if self._has_live_readers(session):
+            raise RuntimeError(
+                f"Cannot reset session {session_id} while requests still read it"
+            )
+
+        # Detach the last streaming turn before releasing its retained KV row.
+        if session.streaming:
+            for turn in session.turns.values():
+                if turn.session is session:
+                    turn.session = None
+
+        # Session turns own multimodal feature references until reset/close.
+        seen_mm = set()
+        for turn in session.turns.values():
+            mm = turn.multimodal_inputs
+            if mm is not None and id(mm) not in seen_mm:
+                seen_mm.add(id(mm))
+                mm.release_features()
+            turn.multimodal_inputs = None
+
+        # Release both session-specific radix references and retained KV/Mamba.
+        self.tree_cache.release_radix_session(session_id)
+        self.tree_cache.release_session(session_id)
+
+        # Keep the Session object and lifecycle context; only retire turn state.
+        session.turns.clear()
+        session._turn_outputs.clear()
+        session.committed_origin_len = None
+        session.committed_unpadded_len = None
+        session.committed_fill_len = None
+        session._inflight = False
+        session.close_on_finish = False
+        session.last_active_time = time.monotonic()
+
     def maybe_reap(self, now: float, interval: float = 1.0):
         # reap sessions every second
         if now - self._last_reap_time > interval:
