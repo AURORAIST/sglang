@@ -341,6 +341,9 @@ class StreamingSession(BasePrefixCache):
                     slot.kv.kv_allocated_len, req_kv.kv_allocated_len
                 )
             slot.save_from_req(req, is_first=is_first)
+            slot.memory_version = self.memory_versions.get(
+                session_id, slot.memory_version
+            )
             self.release_session(session_id)
             if aborted:
                 session.abort_req(req)
@@ -356,6 +359,8 @@ class StreamingSession(BasePrefixCache):
         self._trim_overshoot(req, finished_len)
 
         slot.save_from_req(req, is_first=is_first)
+        # These rows were just computed against the session's current memory.
+        slot.memory_version = self.memory_versions.get(session_id, slot.memory_version)
         # Inherit the authoritative finished length on the slot, not the lagging
         # req clock (under overlap + honest committed the clock lags the in-flight
         # verify by ~1, which would short-change inheritance). Clamp to allocated

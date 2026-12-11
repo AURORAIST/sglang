@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 _CONTROL_PREFIX = None
 
+# Control actions that reset the native KV while keeping the session alive.
+_NATIVE_RESET_ACTIONS = frozenset({"publish", "kv_reset", "memory_read", "reset"})
+
 
 def control_prefix() -> str:
     global _CONTROL_PREFIX
@@ -74,6 +77,12 @@ def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
     # A control operation may retire or publish state the previous forward was
     # still writing, so it runs between steps, not concurrently with one.
     stream = getattr(scheduler, "forward_stream", None)
+    memory = getattr(scheduler, "memory", None)
+    # These actions reset the native KV from inside MemT. The resulting native
+    # close must not be mistaken for the end of the memory session.
+    resets_kv = envelope["action"] in _NATIVE_RESET_ACTIONS and memory is not None
+    if resets_kv:
+        memory.begin_native_reset(envelope["session"])
     context = nullcontext()
     if stream is not None:
         import torch
@@ -89,6 +98,8 @@ def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
     finally:
         if stream is not None:
             stream.synchronize()
+        if resets_kv:
+            memory.end_native_reset(envelope["session"])
     if envelope["action"] == "publish" and result["ok"]:
         # Publishing changes the state every retained KV row was computed from.
         scheduler.memory.note_publish(envelope["session"])

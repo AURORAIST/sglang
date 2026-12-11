@@ -34,6 +34,10 @@ class SessionMemory:
         self.versions: dict[str, int] = {}
         self._closing: set[str] = set()
         self._retiring: set[str] = set()
+        # Sessions whose native KV MemT is resetting right now (publish, a
+        # reading-policy change or an explicit KV reset). Those close events
+        # close the native KV, not the session.
+        self._native_reset: set[str] = set()
 
     # -- read-only views used by the scheduler --
 
@@ -101,7 +105,18 @@ class SessionMemory:
 
     def on_native_closed(self, session_id: str) -> None:
         """Hook for ``SessionController`` once native KV is fully released."""
+        if session_id in self._native_reset:
+            # MemT closed the native KV on purpose (reset_kv) and reopens it
+            # itself; the memory session is still alive.
+            return
         self.close(session_id, native_released=True)
+
+    def begin_native_reset(self, session_id: str) -> None:
+        """Open a window in which a native close is not a session end."""
+        self._native_reset.add(session_id)
+
+    def end_native_reset(self, session_id: str) -> None:
+        self._native_reset.discard(session_id)
 
     def note_publish(self, session_id: str) -> Optional[int]:
         """Record a published memory version; invalidates older KV rows."""
