@@ -725,12 +725,12 @@ class SessionController:
                 mm.release_features()
             turn.multimodal_inputs = None
 
-        # Deferred closes reach this point only after the last native reader
-        # retires. Notify external owners before releasing native cache state:
-        # if an owner cannot close, the native Session remains retryable.
-        self._notify_session_close(session)
+        # Release native cache state first. If an external owner cannot close,
+        # the Session remains registered and a repeated close can retry its
+        # idempotent callback without retaining native KV/Mamba resources.
         self.tree_cache.release_radix_session(session_id)
         self.tree_cache.release_session(session_id)
+        self._notify_session_close(session)
         del self.sessions[session_id]
         log_info_on_rank0(
             logger, f"Session closed: {session_id} (active={len(self.sessions)})"
