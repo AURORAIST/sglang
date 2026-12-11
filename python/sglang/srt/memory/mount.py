@@ -1,12 +1,13 @@
-"""Bind native SGLang sessions to MemT memory sessions.
+"""Attach memory state to a native SGLang session.
 
-SGLang owns the session lifecycle, so it also owns *when* memory state becomes
-resident and when it is released:
+The native session is the only session object; memory state is attached to it,
+never parked in a session of its own. SGLang owns the lifecycle, so it also owns
+*when* memory state becomes resident and when it is released:
 
 * ``open`` creates the native session first, with the caller's own parameters,
-  and only then attaches memory state to it. Neither side replaces the other:
-  a session that retains KV and a session that owns memory state are created
-  for the same id and released independently.
+  and only then attaches memory state to it. A memory open never substitutes its
+  own session object for the native one; if attaching fails the native session
+  is rolled back.
 * ``close`` is called when a native close has *completed*: either immediately
   (idle session) or later from ``SessionController``'s deferred-close path.
   The direction is one-way. A memory operation never re-enters the native
@@ -233,7 +234,7 @@ class SessionMemory:
 
     def check_admission(self, recv_req: Any) -> Any:
         """Reject a memory request before it is turned into a native ``Req``."""
-        from memt_sglang.protocol import is_memt_rid
+        from sglang.srt.memory.protocol import is_memt_rid
 
         rid = getattr(recv_req, "rid", "") or ""
         if not is_memt_rid(rid):

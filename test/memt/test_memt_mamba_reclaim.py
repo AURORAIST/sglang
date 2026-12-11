@@ -51,7 +51,7 @@ def test_t4_aborted_commits_do_not_accumulate_state(server, client, session, beg
         client.control(session, "recover", lease=lease)
         client.control(session, "release", lease=lease)
 
-        from memt_sglang.protocol import TransactionStatus
+        from sglang.srt.memory.protocol import TransactionStatus
 
         current = status(client, session)
         assert current["status"] == TransactionStatus.IDLE, "abort left the transaction open"

@@ -1,8 +1,9 @@
-"""Detect a matrix-memory model without importing MemT.
+"""Detect a matrix-memory model before its weights are loaded.
 
-A memory model is identified by its HF config carrying the MemT sections and
+A memory model is identified by its HF config carrying the memory sections and
 by the model exposing ``memt_state_shapes`` (layer id -> packed state shape).
-The shapes are the only geometry SGLang needs; everything else stays in MemT.
+The shapes are the only geometry the allocator needs; the model package under
+``sglang.srt.models.memt`` supplies everything else.
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def state_shapes(model: Any) -> Optional[dict[int, tuple[int, ...]]]:
 
 def runtime_config(model_config: Any) -> Any:
     """MemT's frozen runtime capacity record, parsed from the HF config."""
-    from memt_sglang.runtime.config import RuntimeConfig
+    from sglang.srt.memory.runtime.config import RuntimeConfig
 
     return RuntimeConfig.from_hf_config(getattr(model_config, "hf_config", None))
 
@@ -62,12 +63,12 @@ def memory_server_enabled(model_config: Any) -> bool:
     if not declares_memory(model_config):
         return False
     try:
-        import memt_sglang  # noqa: F401
+        import sglang.srt.memory.runtime.state  # noqa: F401
+        import sglang.srt.models.memt  # noqa: F401
     except ImportError as error:
         raise RuntimeError(
-            "The HF config declares matrix memory but the memory runtime is "
-            "missing: expected the bundled memt_sglang package next to sglang "
-            "(python/memt_sglang), or an installed copy"
+            "The HF config declares matrix memory but the in-tree memory runtime "
+            "cannot be imported; this sglang build is incomplete"
         ) from error
     return True
 
@@ -81,8 +82,10 @@ def apply_server_defaults(server_args: Any) -> bool:
     if not declares_memory(getattr(server_args, "model_config", None)):
         return False
     if not os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE"):
-        # The model implementation lives in the MemT package, not in sglang.
-        os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models"
+        # Model implementations live in this build under sglang.srt.models.memt;
+        # the registry only scans top-level modules, so it is pointed at the
+        # subpackage that holds the memory architectures.
+        os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "sglang.srt.models.memt"
     if not getattr(server_args, "disable_radix_cache", False):
         raise ValueError(
             "A matrix memory server requires --disable-radix-cache: a shared "

@@ -1,16 +1,17 @@
 """Session control channel and HTTP mount for matrix memory.
 
-The wire protocol, leases, epochs and transactions stay MemT's. SGLang only
-supplies the transport it already has:
+The wire protocol, leases, epochs and transactions come from the memory runtime
+in ``sglang.srt.memory.runtime``; SGLang supplies the transport it already has:
 
-* the scheduler dispatches a tagged ``GetInternalStateReq`` to MemT's worker
+* the scheduler dispatches a tagged ``GetInternalStateReq`` to the worker
   control, on the forward stream, after the previous step's writes are fenced;
-* the tokenizer owns the correlated reply channel, so MemT's ``ControlChannel``
-  can await it exactly as it does under MemT's own launcher;
-* the HTTP app mounts MemT's control routes once, before the server starts.
+* the tokenizer owns the correlated reply channel, so ``ControlChannel`` can
+  await it on the same event loop that serves requests;
+* the HTTP app mounts the control routes once, before the server starts.
 
-No MemT source is edited and no SGLang method is replaced: the two entry points
-below are the ones a request dispatch table and a tokenizer dispatcher call.
+This module is the only control entry: nothing is reached through a second
+launcher, and no SGLang method is replaced — the two entry points below are the
+ones a request dispatch table and a tokenizer dispatcher call.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ AUDIT_PREFIX = "memt-audit-v1:"
 def control_prefix() -> str:
     global _CONTROL_PREFIX
     if _CONTROL_PREFIX is None:
-        from memt_sglang.runtime.control import PREFIX
+        from sglang.srt.memory.runtime.control import PREFIX
 
         _CONTROL_PREFIX = PREFIX
     return _CONTROL_PREFIX
@@ -291,7 +292,7 @@ def _fence_session_requests(scheduler: Any, session: str) -> list:
 
 
 def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
-    from memt_sglang.protocol import SessionError
+    from sglang.srt.memory.protocol import SessionError
 
     try:
         result["result"] = execute_control(scheduler, envelope)
@@ -307,7 +308,7 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
     retire state the previous forward was still writing, so it must not run
     concurrently with one.
     """
-    from memt_sglang.runtime.control import worker_control
+    from sglang.srt.memory.runtime.control import worker_control
 
     memory = getattr(scheduler, "memory", None)
     if memory is not None:
@@ -342,7 +343,7 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
 def install_tokenizer_control(manager: Any) -> Any:
     """Give the tokenizer manager the correlated control channel MemT expects."""
     from sglang.srt.managers.io_struct import GetInternalStateReqOutput
-    from memt_sglang.runtime.control import ControlChannel
+    from sglang.srt.memory.runtime.control import ControlChannel
 
     channel = getattr(manager, "memt_control", None)
     if channel is not None:
@@ -519,18 +520,17 @@ def install_http_routes(
 ):
     """Mount ``/memt/*`` on the running app, before it starts serving.
 
-    Idempotent: MemT's own launcher installs the same protocol before handing
-    over to ``launch_server``, and a second middleware layer would admit every
-    generate request twice.
+    Idempotent: a second installation would add a middleware layer that admits
+    every generate request twice. The memory protocol is mounted here and only
+    here; there is no second launcher that mounts it earlier.
     """
-    from memt_sglang.runtime.http import install_http
+    from sglang.srt.memory.runtime.http import install_http
 
     app = getattr(http_server, "app", None)
     identity = memory_identity(model_config, server_args)
     dp_size = int(getattr(server_args, "dp_size", 1) or 1)
-    # Installed before the capabilities check: an earlier installer (MemT's own
-    # launcher) may already have mounted the protocol, and that must not keep
-    # the audit routes out.
+    # Audit routes are SGLang's own read-only additions, so they are installed
+    # even if the protocol routes are already present.
     if tokenizer_manager is not None and app is not None:
         _install_audit_route(app, tokenizer_manager, dp_size)
     if app is not None and any(

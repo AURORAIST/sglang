@@ -67,15 +67,15 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         raise RuntimeError("Memory model already owns a runtime before pool allocation")
 
     # Read-only reuse of MemT's measurement and budget helpers.
-    from memt_sglang.runtime.config import RuntimeConfig
-    from memt_sglang.runtime.executor import MemoryRuntime
-    from memt_sglang.runtime.features import commit_chunk_policy
-    from memt_sglang.runtime.hooks import (
+    from sglang.srt.memory.runtime.config import RuntimeConfig
+    from sglang.srt.memory.runtime.executor import MemoryRuntime
+    from sglang.srt.memory.runtime.features import commit_chunk_policy
+    from sglang.srt.memory.runtime.hooks import (
         _check_rank_layout,
         _measure_free_gib,
         calculate_budget,
     )
-    from memt_sglang.runtime.state import StatePool, state_bytes_per_session
+    from sglang.srt.memory.runtime.state import StatePool, state_bytes_per_session
     import torch
 
     config = RuntimeConfig.from_hf_config(getattr(runner.model_config, "hf_config", None))
@@ -133,7 +133,7 @@ def finalize_memory_state(runner: Any, allocation: Optional[MemoryAllocation]) -
     """Validate the resulting KV budget and warm up memory tensors."""
     if allocation is None:
         return
-    from memt_sglang.runtime.features import validate_native_kv_capacity
+    from sglang.srt.memory.runtime.features import validate_native_kv_capacity
 
     tokens = runner.max_total_num_tokens
     validate_native_kv_capacity(

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import pytest
 
-pytest.importorskip("memt_sglang", reason="MemT inference package is required")
+pytest.importorskip("sglang.srt.models.memt", reason="In-tree memory models are required")
 pytest.importorskip("sglang", reason="SGLang must be importable (Linux + GPU)")
 
 MODEL_PATH = os.environ.get("MEMT_ACCEPTANCE_MODEL")
@@ -102,7 +102,7 @@ def _launch(tmp_path, *, extra_flags=(), timeout=1800.0) -> Server:
         pytest.skip("set MEMT_ACCEPTANCE_MODEL to a MemT model directory")
     port = _free_port()
     env = os.environ.copy()
-    env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models"
+    env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "sglang.srt.models.memt"
     env["MEMT_STATE_DIRECTORY"] = str(tmp_path / "state")
     env["MEMT_AUDIT_TOKEN"] = AUDIT_TOKEN
     if MEMORY_ENCODING:
@@ -158,14 +158,14 @@ def dp_server(tmp_path_factory) -> Server:
 @pytest.fixture()
 def client(server):
     """A protocol client with an empty session and its own lease scope."""
-    from memt_sglang.client import NativeClient
+    from sglang.srt.memory.client import NativeClient
 
     return NativeClient(server.base_url)
 
 
 @pytest.fixture()
 def dp_client(dp_server):
-    from memt_sglang.client import NativeClient
+    from sglang.srt.memory.client import NativeClient
 
     return NativeClient(dp_server.base_url)
 
