@@ -1,0 +1,157 @@
+"""Allocate session-scoped memory state before the native KV pools.
+
+Order matters: memory state is charged against the same static budget as KV, so
+it must exist before the KV configurator decides how many tokens it can keep.
+The checks after KV allocation are the point of the ordering — a configuration
+that starves KV is rejected at startup instead of during a request.
+
+Everything numeric comes from MemT's own helpers (budget, per-session bytes,
+native capacity validation). SGLang only decides *where* the pool lives and
+when it is created. Allocation is one-shot per worker: native KV allocation can
+leave partial resources behind on failure, so a retry would double-charge.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Optional
+
+from sglang.srt.memory.config import declares_memory, state_shapes
+from sglang.srt.memory.host import MemoryHost
+
+logger = logging.getLogger(__name__)
+
+
+class AllocationStatus(str, Enum):
+    ALLOCATING = "allocating"
+    READY = "ready"
+    FAILED = "failed"
+
+
+@dataclass
+class MemoryAllocation:
+    """One worker's memory state, plus the outcome of its allocation."""
+
+    host: MemoryHost
+    config: Any
+    session_bytes: int
+    pool_bytes: int
+    status: AllocationStatus = AllocationStatus.ALLOCATING
+
+
+def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
+    """Create the memory pool for a memory model; ``None`` for every other run."""
+    if getattr(runner, "is_draft_worker", False):
+        return None
+    model = getattr(runner, "model", None)
+    shapes = state_shapes(model)
+    if shapes is None:
+        if declares_memory(getattr(runner, "model_config", None)):
+            raise ValueError(
+                "Memory model did not expose memt_state_shapes before pool allocation"
+            )
+        return None
+
+    previous = getattr(runner, "_memory_allocation", None)
+    if previous is not None:
+        if previous.status != AllocationStatus.READY:
+            raise RuntimeError(
+                "Memory pool initialization is incomplete or failed; restart the worker"
+            )
+        raise RuntimeError(
+            "Cannot reconfigure initialized memory/KV pools; restart the worker"
+        )
+    if getattr(model, "memt_runtime", None) is not None:
+        raise RuntimeError("Memory model already owns a runtime before pool allocation")
+
+    # Read-only reuse of MemT's measurement and budget helpers.
+    from memt_sglang.runtime.config import RuntimeConfig
+    from memt_sglang.runtime.executor import MemoryRuntime
+    from memt_sglang.runtime.features import commit_chunk_policy
+    from memt_sglang.runtime.hooks import (
+        _check_rank_layout,
+        _measure_free_gib,
+        calculate_budget,
+    )
+    from memt_sglang.runtime.state import StatePool, state_bytes_per_session
+    import torch
+
+    config = RuntimeConfig.from_hf_config(getattr(runner.model_config, "hf_config", None))
+    session_bytes = state_bytes_per_session(shapes)
+    fraction = runner.server_args.mem_fraction_static
+    layout = (tuple(sorted(shapes.items())), config, fraction, commit_chunk_policy())
+    _check_rank_layout(layout)
+
+    free_before = _measure_free_gib(runner)
+    budget = calculate_budget(
+        free_gib=free_before,
+        pre_model_load_gib=runner.pre_model_load_memory,
+        mem_fraction_static=fraction,
+        session_bytes=session_bytes,
+        config=config,
+    )
+    if budget.remaining_bytes <= 0:
+        raise MemoryError(
+            f"Memory state needs {budget.pool_bytes} bytes and leaves no KV budget; "
+            f"max_sessions_per_rank must be <= {budget.max_sessions} with "
+            f"max_inflight_commits_per_rank={config.max_inflight_commits_per_rank}. "
+            "This bound still excludes native recurrent-state reservation and min_kv_tokens."
+        )
+
+    device = (
+        torch.device(runner.device, runner.gpu_id)
+        if runner.device == "cuda"
+        else torch.device(runner.device)
+    )
+    pool = StatePool(
+        shapes,
+        max_sessions_per_rank=config.max_sessions_per_rank,
+        max_inflight_commits_per_rank=config.max_inflight_commits_per_rank,
+        device=device,
+    )
+    host = MemoryHost(MemoryRuntime(pool))
+    model.memt_runtime = host
+
+    allocation = MemoryAllocation(host, config, session_bytes, budget.pool_bytes)
+    runner._memory_allocation = allocation
+    free_after = _measure_free_gib(runner)
+    logger.info(
+        "Memory state pool: %d bytes (policy=%s), free before=%.6f GiB, "
+        "free after=%.6f GiB (world minimum); eager KV estimate=%d bytes",
+        pool.nbytes,
+        host.policy_name,
+        free_before,
+        free_after,
+        budget.remaining_bytes,
+    )
+    return allocation
+
+
+def finalize_memory_state(runner: Any, allocation: Optional[MemoryAllocation]) -> None:
+    """Validate the resulting KV budget and warm up memory tensors."""
+    if allocation is None:
+        return
+    from memt_sglang.runtime.features import validate_native_kv_capacity
+
+    tokens = runner.max_total_num_tokens
+    validate_native_kv_capacity(
+        tokens, getattr(runner.server_args, "max_total_tokens", None)
+    )
+    if tokens < allocation.config.min_kv_tokens:
+        raise MemoryError(
+            f"SGLang max_total_num_tokens={tokens} is below "
+            f"memt_runtime.min_kv_tokens={allocation.config.min_kv_tokens}; "
+            "reduce max_sessions_per_rank and check --max-total-tokens."
+        )
+    hooks = getattr(runner.model, "_memory_hooks", None)
+    if hooks is not None:
+        hooks.warmup_memory(runner)
+    allocation.status = AllocationStatus.READY
+
+
+def mark_memory_allocation_failed(allocation: Optional[MemoryAllocation]) -> None:
+    """Record that this worker cannot be retried after a partial allocation."""
+    if allocation is not None:
+        allocation.status = AllocationStatus.FAILED
