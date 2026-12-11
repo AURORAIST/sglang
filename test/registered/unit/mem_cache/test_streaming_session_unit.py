@@ -16,6 +16,20 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+class _SlotAccountingAllocator:
+    """Tracks live Mamba slot ownership and rejects leaks or double frees."""
+
+    def __init__(self, live_slots):
+        self.live_slots = set(live_slots)
+        self.freed = []
+
+    def free(self, indices: torch.Tensor):
+        for index in indices.reshape(-1).tolist():
+            assert index in self.live_slots, f"slot {index} was freed twice or was not owned"
+            self.live_slots.remove(index)
+            self.freed.append(index)
+
+
 class _FakeAllocator(BaseTokenToKVPoolAllocator):
     """Single-pool double. Subclassing the base routes free_full / free_segment /
     free_segments into free(), so a new free API cannot slip past the recorder."""
@@ -226,7 +240,13 @@ def test_preabort_detaches_session_and_preserves_slot():
 )
 def test_release_session_frees_only_owned_mamba_slots(empty, expected):
     """Session teardown returns the main Mamba slot and only live ping-pong slots."""
-    allocator = _FakeAllocator()
+    live_slots = {5}
+    live_slots.update(
+        index
+        for index, is_empty in zip((6, 7), empty)
+        if not is_empty
+    )
+    allocator = _SlotAccountingAllocator(live_slots)
     cache = StreamingSession(
         SimpleNamespace(
             token_to_kv_pool_allocator=SimpleNamespace(state_slots=allocator),
@@ -247,7 +267,8 @@ def test_release_session_frees_only_owned_mamba_slots(empty, expected):
     cache.release_session("session-a")
 
     assert "session-a" not in cache.slots
-    assert [indices.tolist() for indices in allocator.freed] == expected
+    assert allocator.freed == [index for group in expected for index in group]
+    assert allocator.live_slots == set()
 
 
 def test_trim_overshoot_postcondition():
