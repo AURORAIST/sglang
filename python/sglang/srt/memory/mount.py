@@ -97,6 +97,12 @@ class SessionMemory:
                 logger.warning(
                     "Memory session create failed for %s: %s", session_id, error
                 )
+                try:
+                    # The create may have been applied even though its reply was
+                    # lost; close is the only way to make the two sides agree.
+                    self._control({"action": "close", "session": session_id})
+                except Exception:
+                    pass  # MemT never accepted it; nothing to roll back
                 if native_opened:
                     self._close_native(session_id)
                 return False
@@ -144,14 +150,16 @@ class SessionMemory:
         ``create``, and that path never passes through ``Scheduler.open_session``.
         Attaching here keeps "a session exists ⇒ it has memory state" true for
         both entry points instead of only for clients that call ``/open_session``.
+
+        Failures propagate on purpose: a session without its memory state is
+        not a session this server can serve, so the open has to fail and roll
+        back rather than leave a half-built session behind.
         """
         if session_id in self.versions:
             return
-        try:
-            self.attach(session_id, native_opened=False)
-        except Exception as error:  # memory state must not break the open path
-            logger.warning(
-                "Memory attach failed for opened session %s: %s", session_id, error
+        if not self.attach(session_id, native_opened=False):
+            raise RuntimeError(
+                f"memory state could not be attached to session {session_id}"
             )
 
     def note_publish(self, session_id: str) -> Optional[int]:

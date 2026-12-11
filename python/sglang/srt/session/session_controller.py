@@ -401,7 +401,20 @@ class SessionController:
                 # A session may also be opened by a component that is not the
                 # scheduler (memory control opens KV for a client-created
                 # session); the observer keeps that path symmetrical with close.
-                self.on_session_opened(session_id)
+                #
+                # The observer may attach state the session cannot exist
+                # without. If it fails, the session must not be left behind:
+                # callers then see a failed open, which is what lets the memory
+                # side roll its own create back.
+                try:
+                    self.on_session_opened(session_id)
+                except Exception:
+                    self.sessions.pop(session_id, None)
+                    logger.exception(
+                        "Session %s was rolled back: its state could not be attached",
+                        session_id,
+                    )
+                    return OpenSessionReqOutput(session_id=session_id, success=False)
             return OpenSessionReqOutput(session_id=session_id, success=True)
 
     def close(self, recv_req: CloseSessionReqInput):
