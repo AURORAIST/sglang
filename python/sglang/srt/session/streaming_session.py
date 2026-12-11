@@ -248,7 +248,10 @@ class StreamingSession(BasePrefixCache):
         current = self.memory_versions.get(session.session_id, slot.memory_version)
         if slot.memory_version != current:
             # Memory was published after these rows were computed; reusing them
-            # would continue from state the model no longer has.
+            # would continue from state the model no longer has. The rows can
+            # never be read again, so their KV, Mamba and tree-lock resources
+            # must go back to the allocators now instead of at session close.
+            self.discard_slot(session.session_id)
             return None
         return slot
 
@@ -326,6 +329,10 @@ class StreamingSession(BasePrefixCache):
         assert req_kv is not None, "A finishing streaming request must own KV"
         session_id = session.session_id
         slot = self.slots.get(session_id)
+        # A slot whose rows this request did not adopt still owns KV, Mamba
+        # state and a tree lock. Saving over it would drop those references
+        # without returning them, so reclaim it first.
+        slot = self._reclaim_stale_slot(session_id, req, slot)
         is_first = slot is None
 
         reason = req.finished_reason or req.to_finish
@@ -436,6 +443,40 @@ class StreamingSession(BasePrefixCache):
         slot = self.slots.pop(session_id, None)
         if slot is None:
             return
+        logger.info(
+            "Session KV released: %s", session_id
+        )
+        self._release_slot(slot)
+
+    def discard_slot(self, session_id: str) -> bool:
+        """Return a slot's resources to their allocators without closing the
+        session. Used when the published memory moved on and its KV can never
+        be read again."""
+        slot = self.slots.pop(session_id, None)
+        if slot is None:
+            return False
+        self._release_slot(slot)
+        return True
+
+    def _reclaim_stale_slot(
+        self, session_id: str, req: Req, slot: Optional[SessionSlot]
+    ) -> Optional[SessionSlot]:
+        """Drop a slot this request is not taking over.
+
+        A finishing request either adopted the slot's rows (same pool row) and
+        is extending them, or it computed fresh KV. In the second case the
+        slot's KV, Mamba state and tree lock belong to a state nothing can read
+        any more and must be freed before the new state overwrites them.
+        """
+        if slot is None or slot.kv is None:
+            return slot
+        if slot.req_pool_idx is not None and slot.req_pool_idx == req.req_pool_idx:
+            return slot
+        self.discard_slot(session_id)
+        return None
+
+    def _release_slot(self, slot: SessionSlot) -> None:
+        """Free the pool resources and tree lock a slot still holds."""
         protected_len = slot.cache_protected_len
         lock_node = slot.last_node
         slot_kv = slot.kv
@@ -444,9 +485,7 @@ class StreamingSession(BasePrefixCache):
             if slot_kv is not None
             else 0
         )
-        logger.info(
-            "Session KV released: %s (%d tokens freed)", session_id, tokens_freed
-        )
+        logger.info("Session KV rows returned: %d tokens", tokens_freed)
 
         if lock_node is not None:
             if slot.swa_uuid_for_lock is not None:

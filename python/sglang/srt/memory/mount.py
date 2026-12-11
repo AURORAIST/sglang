@@ -3,18 +3,24 @@
 SGLang owns the session lifecycle, so it also owns *when* memory state becomes
 resident and when it is released:
 
-* ``open`` is called from ``Scheduler.open_session``. It materializes the
-  memory session (``create``) and, when KV retention is enabled, the native
-  streaming session that MemT manages.
+* ``open`` creates the native session first, with the caller's own parameters,
+  and only then attaches memory state to it. Neither side replaces the other:
+  a session that retains KV and a session that owns memory state are created
+  for the same id and released independently.
 * ``close`` is called when a native close has *completed*: either immediately
   (idle session) or later from ``SessionController``'s deferred-close path.
   The direction is one-way. A memory operation never re-enters the native
   close path; it only updates the register of sessions that retain KV.
 
-The published memory version is tracked here as well. A publish makes every
-KV row computed against the previous state unusable, so the streaming cache is
-told which version the session is now at; slots keep the version they were
-built with and are ignored when the two disagree.
+Two orders are enforced here, because the protocol depends on them:
+
+* a commit request that finished has *not* published anything. The candidate
+  lives in its transaction until a publish moves it, so a turnaround that reads
+  the session before publishing would read the previous state. Such a session
+  is therefore closed to admission until it publishes (or is aborted).
+* publishing invalidates every KV row computed against the previous state. The
+  streaming cache is told the new version; slots keep the version they were
+  built with and are discarded when the two disagree.
 """
 
 from __future__ import annotations
@@ -23,6 +29,9 @@ import logging
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# Control actions that reset the native KV while keeping the session alive.
+NATIVE_RESET_ACTIONS = frozenset({"publish", "kv_reset", "memory_read", "reset"})
 
 
 class SessionMemory:
@@ -38,6 +47,10 @@ class SessionMemory:
         # reading-policy change or an explicit KV reset). Those close events
         # close the native KV, not the session.
         self._native_reset: set[str] = set()
+        # A finished commit whose candidate is not published yet, and the
+        # publish currently in flight. Both keep the next turn out.
+        self.pending_commit: set[str] = set()
+        self.publishing: set[str] = set()
 
     # -- read-only views used by the scheduler --
 
@@ -54,32 +67,38 @@ class SessionMemory:
     # -- session lifecycle --
 
     def open(self, recv_req: Any) -> Any:
-        """Create memory state for a freshly opened native session."""
+        """Open the native session, then materialize memory for it."""
         from sglang.srt.managers.io_struct import OpenSessionReqOutput
 
         session_id = recv_req.session_id
-        if session_id is None:
-            return OpenSessionReqOutput(session_id=session_id, success=False)
+        output = self.scheduler.session_controller.open(recv_req)
+        if session_id is None or not output.success:
+            return output
+        if self.attach(session_id, native_opened=True):
+            return output
+        return OpenSessionReqOutput(session_id=session_id, success=False)
+
+    def attach(self, session_id: str, *, native_opened: bool) -> bool:
+        """Give an existing native session its memory state."""
         if session_id in self.versions:
-            return OpenSessionReqOutput(session_id=session_id, success=True)
-
-        # A client may have created the memory session before opening the
-        # native one; adopt it instead of failing the open.
-        if session_id in self.runtime.worker_sessions.pool.sessions:
-            self._adopt(session_id)
-            return OpenSessionReqOutput(session_id=session_id, success=True)
-
-        native_exists = session_id in self.scheduler.session_controller
-        retain = self.retain_kv and not native_exists
-        try:
-            self._control(
-                {"action": "create", "session": session_id, "retain_kv": retain}
-            )
-        except Exception as error:  # MemT capacity/session errors are user errors
-            logger.warning("Memory session create failed for %s: %s", session_id, error)
-            return OpenSessionReqOutput(session_id=session_id, success=False)
+            return True
+        adopted = session_id in self.runtime.worker_sessions.pool.sessions
+        if not adopted:
+            try:
+                # The native session already exists, so MemT must not open one.
+                self._control(
+                    {"action": "create", "session": session_id, "retain_kv": False}
+                )
+            except Exception as error:  # MemT capacity errors are user errors
+                logger.warning(
+                    "Memory session create failed for %s: %s", session_id, error
+                )
+                if native_opened:
+                    self._close_native(session_id)
+                return False
         self._adopt(session_id)
-        return OpenSessionReqOutput(session_id=session_id, success=True)
+        self._register_retention(session_id)
+        return True
 
     def close(self, session_id: str, *, native_released: bool) -> None:
         """Release memory state after the native session is gone (idempotent)."""
@@ -100,6 +119,8 @@ class SessionMemory:
                 )
         finally:
             self._closing.discard(session_id)
+            self.pending_commit.discard(session_id)
+            self.publishing.discard(session_id)
             self.versions.pop(session_id, None)
             self._stamp_version(session_id, None)
 
@@ -111,20 +132,41 @@ class SessionMemory:
             return
         self.close(session_id, native_released=True)
 
-    def begin_native_reset(self, session_id: str) -> None:
-        """Open a window in which a native close is not a session end."""
-        self._native_reset.add(session_id)
-
-    def end_native_reset(self, session_id: str) -> None:
-        self._native_reset.discard(session_id)
-
     def note_publish(self, session_id: str) -> Optional[int]:
         """Record a published memory version; invalidates older KV rows."""
         if session_id not in self.versions:
             return None
+        self.pending_commit.discard(session_id)
         self.versions[session_id] += 1
         self._stamp_version(session_id, self.versions[session_id])
         return self.versions[session_id]
+
+    # -- control window (shared by every entry point) --
+
+    def before_control(self, envelope: dict) -> None:
+        """Mark what a control action is about to do to the native session."""
+        action = envelope.get("action")
+        session = envelope.get("session")
+        if session is None:
+            return
+        if action in NATIVE_RESET_ACTIONS:
+            self._native_reset.add(session)
+        if action == "publish":
+            self.publishing.add(session)
+
+    def after_control(self, envelope: dict, ok: bool) -> None:
+        action = envelope.get("action")
+        session = envelope.get("session")
+        if session is None:
+            return
+        if action in NATIVE_RESET_ACTIONS:
+            self._native_reset.discard(session)
+        if action == "publish":
+            self.publishing.discard(session)
+            if ok:
+                # Only a successful publish makes the candidate readable, and
+                # only then may the next turn be admitted.
+                self.note_publish(session)
 
     # -- request lifecycle --
 
@@ -148,6 +190,18 @@ class SessionMemory:
                 rid=rid,
                 abort_message="Memory requests carry their session in the request ID",
             )
+        if request.session in self.publishing:
+            return AbortReq(
+                rid=rid, abort_message="The session is publishing its memory state"
+            )
+        if request.session in self.pending_commit:
+            # Request finish is not turn completion: the candidate is committed
+            # to its transaction but not published, so the session's readable
+            # state is still the previous one.
+            return AbortReq(
+                rid=rid,
+                abort_message="The session has a commit that is not published yet",
+            )
         params = recv_req.session_params
         if request.operation == "commit":
             if params is not None:
@@ -170,10 +224,13 @@ class SessionMemory:
 
     def on_step_finished(self, reqs: Any) -> None:
         """Retire memory requests whose native request just reached a terminal state."""
+        from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
         for req in reqs:
             if req.finished_reason is None and req.to_finish is None:
                 continue
-            self.retire(req.rid)
+            reason = req.finished_reason or req.to_finish
+            self.retire(req.rid, succeeded=not isinstance(reason, FINISH_ABORT))
 
     def on_abort(self, rid: str) -> None:
         """A waiting or running request was aborted by the scheduler."""
@@ -193,7 +250,7 @@ class SessionMemory:
         if record.request.operation == "commit":
             self.retire(req.rid)
 
-    def retire(self, rid: str) -> None:
+    def retire(self, rid: str, *, succeeded: bool = False) -> None:
         """Fence one memory request; late native steps then become no-ops."""
         if rid in self._retiring:
             return
@@ -209,6 +266,10 @@ class SessionMemory:
                     "request_id": rid,
                 }
             )
+            if succeeded and record.request.operation == "commit":
+                # The forward finished, so the transaction holds a new
+                # candidate. It is readable only after a publish.
+                self.pending_commit.add(record.request.session)
         except Exception as error:  # never let retirement break the scheduler loop
             logger.warning("Memory request retire failed for %s: %s", rid, error)
         finally:
@@ -220,11 +281,30 @@ class SessionMemory:
         self.versions.setdefault(session_id, 0)
         self._stamp_version(session_id, self.versions[session_id])
 
+    def _register_retention(self, session_id: str) -> None:
+        """Tell MemT that this native session's KV belongs to the session.
+
+        Retained KV is what makes a turn extend the acknowledged prefix, so the
+        memory side must own the reset/close of those rows.
+        """
+        if self.retain_kv and session_id in self.scheduler.session_controller:
+            self.runtime.kv_sessions.add(session_id)
+
+    def _close_native(self, session_id: str) -> None:
+        from sglang.srt.managers.io_struct import CloseSessionReqInput
+
+        if session_id in self.scheduler.session_controller:
+            self.scheduler.session_controller.close(
+                CloseSessionReqInput(session_id=session_id)
+            )
+
     def _control(self, envelope: dict) -> Any:
         # Read-only entry point: MemT owns the state, SGLang owns the timing.
-        from memt_sglang.runtime.control import worker_control
+        # It goes through the same forward-stream fence as every other control
+        # message, so a retire can never race an in-flight forward.
+        from sglang.srt.memory.control import execute_control
 
-        return worker_control(self.scheduler, envelope)
+        return execute_control(self.scheduler, envelope)
 
     def _stamp_version(self, session_id: str, version: Optional[int]) -> None:
         cache = self._streaming_cache()

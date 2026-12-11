@@ -25,9 +25,6 @@ logger = logging.getLogger(__name__)
 
 _CONTROL_PREFIX = None
 
-# Control actions that reset the native KV while keeping the session alive.
-_NATIVE_RESET_ACTIONS = frozenset({"publish", "kv_reset", "memory_read", "reset"})
-
 
 def control_prefix() -> str:
     global _CONTROL_PREFIX
@@ -72,37 +69,44 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
 
 def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
     from memt_sglang.protocol import SessionError
+
+    try:
+        result["result"] = execute_control(scheduler, envelope)
+    except (ValueError, SessionError, OSError) as error:
+        result.update(ok=False, error=str(error), error_type=type(error).__name__)
+
+
+def execute_control(scheduler: Any, envelope: dict) -> Any:
+    """Run one control action between steps, on the forward stream.
+
+    Every control entry point goes through here: the dispatch table, session
+    open/close, and request retirement. A control operation may publish or
+    retire state the previous forward was still writing, so it must not run
+    concurrently with one.
+    """
     from memt_sglang.runtime.control import worker_control
 
-    # A control operation may retire or publish state the previous forward was
-    # still writing, so it runs between steps, not concurrently with one.
-    stream = getattr(scheduler, "forward_stream", None)
     memory = getattr(scheduler, "memory", None)
-    # These actions reset the native KV from inside MemT. The resulting native
-    # close must not be mistaken for the end of the memory session.
-    resets_kv = envelope["action"] in _NATIVE_RESET_ACTIONS and memory is not None
-    if resets_kv:
-        memory.begin_native_reset(envelope["session"])
+    if memory is not None:
+        memory.before_control(envelope)
+    stream = getattr(scheduler, "forward_stream", None)
     context = nullcontext()
     if stream is not None:
         import torch
 
         stream.synchronize()
         context = torch.cuda.stream(stream)
+    ok = False
     try:
         with context:
-            result["result"] = worker_control(scheduler, envelope)
-    except (ValueError, SessionError, OSError) as error:
-        result.update(ok=False, error=str(error), error_type=type(error).__name__)
-        return
+            result = worker_control(scheduler, envelope)
+        ok = True
+        return result
     finally:
         if stream is not None:
             stream.synchronize()
-        if resets_kv:
-            memory.end_native_reset(envelope["session"])
-    if envelope["action"] == "publish" and result["ok"]:
-        # Publishing changes the state every retained KV row was computed from.
-        scheduler.memory.note_publish(envelope["session"])
+        if memory is not None:
+            memory.after_control(envelope, ok)
 
 
 def install_tokenizer_control(manager: Any) -> Any:
