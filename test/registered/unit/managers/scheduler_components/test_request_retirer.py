@@ -14,6 +14,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.sampling import sampling_params_pool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
+from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope
@@ -71,6 +72,40 @@ class TestRelease(CustomTestCase):
 
         self.assertEqual(list(queue), [other])
         self.assertIsNone(req.owner_list)
+
+    def test_abort_releases_streaming_session_admission(self):
+        calls = []
+        req = _req(FINISH_ABORT(), calls)
+        session = Session(
+            capacity_of_str_len=128,
+            session_id="streaming-session",
+            streaming=True,
+        )
+        session._inflight = True
+        req.session = session
+
+        self._release(req, calls, verb="abort")
+
+        self.assertFalse(session._inflight)
+
+    def test_terminal_abort_after_retract_releases_session_but_keeps_last_turn(self):
+        req = _req(FINISH_ABORT(), [])
+        session = Session(
+            capacity_of_str_len=128,
+            session_id="streaming-session",
+            streaming=True,
+        )
+        previous_turn = SimpleNamespace(rid="previous-turn")
+        session.turns[previous_turn.rid] = previous_turn
+        session._inflight = True
+        req.session = session
+
+        retirer = release_only_retirer(tree_cache=MagicMock())
+        retirer.send_abort_output = lambda abort_req, req: None
+        retirer.abort_retracted(req, reason=FINISH_ABORT("cancelled"))
+
+        self.assertFalse(session._inflight)
+        self.assertIs(session.turns[previous_turn.rid], previous_turn)
 
 
 class TestPenaltyIndexExit(CustomTestCase):
