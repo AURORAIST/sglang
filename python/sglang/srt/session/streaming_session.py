@@ -154,6 +154,10 @@ class StreamingSession(BasePrefixCache):
         # Current published memory version per session; absent means "not a
         # memory session", which leaves native behaviour untouched.
         self.memory_versions: Dict[str, int] = {}
+        # Version each admitted request reads, keyed by request id. A request
+        # whose session was published over while it ran must not cache its rows
+        # under the new version, because they were computed from the old state.
+        self.admission_versions: Dict[str, int] = {}
 
     def set_memory_version(
         self, session_id: Optional[str], version: Optional[int]
@@ -328,6 +332,16 @@ class StreamingSession(BasePrefixCache):
         req_kv = req.kv
         assert req_kv is not None, "A finishing streaming request must own KV"
         session_id = session.session_id
+        current = self.memory_versions.get(session_id)
+        admitted = self.admission_versions.pop(req.rid, None)
+        if admitted is not None and current is not None and admitted != current:
+            # The session's state was published over while this request ran, so
+            # its rows belong to a state nobody may read again. Return the
+            # capacity instead of caching rows that would look current.
+            self.release_session(session_id)
+            if isinstance(reason := (req.finished_reason or req.to_finish), FINISH_ABORT):
+                session.abort_req(req)
+            return True
         slot = self.slots.get(session_id)
         # A slot whose rows this request did not adopt still owns KV, Mamba
         # state and a tree lock. Saving over it would drop those references

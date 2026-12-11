@@ -55,6 +55,10 @@ class SessionMemory:
         # publish currently in flight. Both keep the next turn out.
         self.pending_commit: set[str] = set()
         self.publishing: set[str] = set()
+        # Published, but the other ranks have not confirmed the KV invalidation.
+        # The session stays unreadable until it is confirmed, so a failed fan-out
+        # leaves it closed rather than silently open.
+        self.invalidation_pending: set[str] = set()
 
     # -- read-only views used by the scheduler --
 
@@ -133,6 +137,7 @@ class SessionMemory:
             self.publishing.discard(session_id)
             self.versions.pop(session_id, None)
             self.published.pop(session_id, None)
+            self.invalidation_pending.discard(session_id)
             self._stamp_version(session_id, None)
 
     def on_native_closed(self, session_id: str) -> None:
@@ -170,7 +175,15 @@ class SessionMemory:
         self._stamp_version(session_id, version)
         if session_id in self.versions:
             self.versions[session_id] = version
+        # Publishing is reversible from the client's point of view: until every
+        # rank confirms, the turn is not readable anywhere.
+        self.invalidation_pending.add(session_id)
         return version if session_id in self.versions else None
+
+    def confirm_invalidation(self, session_id: str) -> int:
+        """Every rank has applied the published version; the session is readable."""
+        self.invalidation_pending.discard(session_id)
+        return self.published.get(session_id, 0)
 
     def echo_publish(self, session_id: str, version: Optional[int] = None) -> int:
         """Apply a publish that happened on the rank that owns the session.
@@ -250,6 +263,13 @@ class SessionMemory:
                 rid=rid,
                 abort_message="The session has a commit that is not published yet",
             )
+        if request.session in self.invalidation_pending:
+            # Memory is published, but some rank has not confirmed its KV
+            # invalidation yet. Nothing may read the session until it does.
+            return AbortReq(
+                rid=rid,
+                abort_message="The session is waiting for KV invalidation to complete",
+            )
         params = recv_req.session_params
         if request.operation == "commit":
             if params is not None:
@@ -268,7 +288,20 @@ class SessionMemory:
                 )
         elif params is not None and params.id != request.session:
             return AbortReq(rid=rid, abort_message="Memory request session mismatch")
+        self._record_admission(rid, request.session)
         return None
+
+    def _record_admission(self, rid: str, session_id: str) -> None:
+        """Remember the version this request reads, so its rows can be judged.
+
+        A request that finishes after the session's state was published over is
+        holding rows computed against the superseded state; the streaming cache
+        drops them instead of caching them under the new version.
+        """
+        cache = getattr(self.scheduler, "tree_cache", None)
+        versions = getattr(cache, "admission_versions", None)
+        if versions is not None:
+            versions[rid] = self.published.get(session_id, 0)
 
     def on_step_finished(self, reqs: Any) -> None:
         """Retire memory requests whose native request just reached a terminal state."""
@@ -343,6 +376,7 @@ class SessionMemory:
             "published": dict(self.published),
             "pending_commit": sorted(self.pending_commit),
             "publishing": sorted(self.publishing),
+            "invalidation_pending": sorted(self.invalidation_pending),
         }
 
     def _register_retention(self, session_id: str) -> None:

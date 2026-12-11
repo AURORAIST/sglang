@@ -195,13 +195,52 @@ def _run_audit(scheduler: Any, envelope: dict) -> Any:
     action = envelope.get("action")
     if action == "audit":
         return audit_state(scheduler)
-    if action == "publish_echo":
-        memory = getattr(scheduler, "memory", None)
-        version = envelope.get("version")
-        if memory is None:
-            return {"version": int(version or 0)}
-        return {"version": memory.echo_publish(envelope["session"], version)}
+    if action in ("publish_echo", "publish_confirm"):
+        return _run_audit_control(scheduler, envelope)
     raise ValueError(f"Unknown memory audit action {action!r}")
+
+
+def _run_audit_control(scheduler: Any, envelope: dict) -> Any:
+    """Run an invalidation action on the forward stream, like MemT control.
+
+    ``publish_echo`` rewrites the version every streaming slot is checked
+    against, so it has to observe the same ordering as a publish: it must not
+    land in the middle of a forward that is still writing rows for this session.
+    """
+    memory = getattr(scheduler, "memory", None)
+    action = envelope["action"]
+    session = envelope["session"]
+    stream = getattr(scheduler, "forward_stream", None)
+    context = nullcontext()
+    if stream is not None:
+        import torch
+
+        stream.synchronize()
+        context = torch.cuda.stream(stream)
+    with context:
+        if memory is None:
+            return {"version": int(envelope.get("version") or 0), "fenced": []}
+        if action == "publish_echo":
+            version = memory.echo_publish(session, envelope.get("version"))
+            # A turn still running on the superseded state cannot be allowed to
+            # finish and cache its rows as the new version.
+            return {"version": version, "fenced": _fence_session_requests(scheduler, session)}
+        return {"version": memory.confirm_invalidation(session), "fenced": []}
+
+
+def _fence_session_requests(scheduler: Any, session: str) -> list:
+    """Abort in-flight requests that were computed against the old state."""
+    from sglang.srt.managers.io_struct import AbortReq
+
+    rids = [
+        req.rid
+        for req in getattr(getattr(scheduler, "running_batch", None), "reqs", ())
+        if getattr(getattr(req, "session", None), "session_id", None) == session
+        and not getattr(req, "finished", lambda: False)()
+    ]
+    for rid in rids:
+        scheduler.abort_request(AbortReq(rid=rid))
+    return rids
 
 
 def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
@@ -335,9 +374,22 @@ def _barrier_publish(manager: Any, rid: str, message: Any, channel: Any) -> None
     """
     envelope = json.loads(rid[len(control_prefix()) :])
     target = int((message.internal_state.get("result") or {}).get("published_version") or 0)
+    dp_size = int(getattr(manager.server_args, "dp_size", 1) or 1)
     try:
         loop = asyncio.get_running_loop()
-    except RuntimeError:  # no loop: nothing can be awaiting this reply
+    except RuntimeError:
+        if dp_size <= 1:
+            channel.receive(message)
+            return
+        # Without a loop the fan-out cannot happen; reporting success would be
+        # the fake barrier again, so this has to fail closed.
+        state = dict(getattr(message, "internal_state", None) or {})
+        state.update(
+            ok=False,
+            error="publish echo requires an event loop when dp_size > 1",
+            error_type="SessionError",
+        )
+        message.internal_state = state
         channel.receive(message)
         return
     task = loop.create_task(
@@ -364,6 +416,9 @@ async def _echo_and_confirm(
                 raise RuntimeError(
                     f"rank {rank} applied version {applied}, expected {target}"
                 )
+        # The owner keeps the session blocked until it learns the fan-out is
+        # complete, so a failure below leaves it fail-closed instead of open.
+        await call_rank(manager, envelope["rank"], "publish_confirm", session=session)
     except BaseException as error:
         # A rank that did not confirm may still hold pre-publish rows: the
         # publish must not be reported as globally successful.
@@ -424,37 +479,84 @@ def install_http_routes(
     from memt_sglang.runtime.http import install_http
 
     app = getattr(http_server, "app", None)
+    identity = memory_identity(model_config, server_args)
+    dp_size = int(getattr(server_args, "dp_size", 1) or 1)
+    # Installed before the capabilities check: an earlier installer (MemT's own
+    # launcher) may already have mounted the protocol, and that must not keep
+    # the audit routes out.
+    if tokenizer_manager is not None and app is not None:
+        _install_audit_route(app, tokenizer_manager, dp_size)
     if app is not None and any(
         getattr(route, "path", None) == "/memt/capabilities" for route in app.routes
     ):
         return None
-    identity = memory_identity(model_config, server_args)
-    dp_size = int(getattr(server_args, "dp_size", 1) or 1)
-    if tokenizer_manager is not None and app is not None:
-        _install_audit_route(app, tokenizer_manager, dp_size)
     return install_http(http_server, identity, dp_size=dp_size)
 
 
 def _install_audit_route(app: Any, manager: Any, dp_size: int) -> None:
-    """Expose the per-rank resource accounting acceptance tests need.
+    """Expose per-rank accounting and invalidation retry to acceptance tests.
 
-    Read-only, and absent unless ``MEMT_AUDIT_TOKEN`` is set: it reveals session
-    identifiers and pool internals, so it must not be reachable on a normal
-    serving deployment. Clients must send the token in ``x-memt-audit-token``.
+    Both routes reveal session identifiers and pool internals, so they exist
+    only when ``MEMT_AUDIT_TOKEN`` is set and require it in a header.
     """
+    from fastapi import HTTPException, Request
+
     token = os.environ.get("MEMT_AUDIT_TOKEN")
     if not token:
         return
-    if any(getattr(route, "path", None) == "/memt/audit" for route in app.routes):
-        return
 
-    async def audit(request: Any) -> dict:
-        from fastapi import HTTPException
-
+    def authorize(request: Request) -> None:
         if request.headers.get("x-memt-audit-token") != token:
             raise HTTPException(status_code=404)
-        return {
-            "ranks": [await call_rank(manager, rank, "audit") for rank in range(dp_size)]
-        }
 
-    app.add_api_route("/memt/audit", audit, methods=["GET"])
+    if not any(getattr(route, "path", None) == "/memt/audit" for route in app.routes):
+
+        async def audit(request: Request) -> dict:
+            authorize(request)
+            return {
+                "ranks": [
+                    await call_rank(manager, rank, "audit") for rank in range(dp_size)
+                ]
+            }
+
+        app.add_api_route("/memt/audit", audit, methods=["GET"])
+
+    if not any(
+        getattr(route, "path", None) == "/memt/invalidation/confirm"
+        for route in app.routes
+    ):
+
+        async def confirm(request: Request) -> dict:
+            """Retry the KV invalidation fan-out without re-running the publish.
+
+            MemT removes a published transaction, so a failed fan-out cannot be
+            repaired by publishing again; only the invalidation is repeatable.
+            """
+            authorize(request)
+            session = request.query_params.get("session")
+            if not session:
+                raise HTTPException(status_code=400, detail="session is required")
+            states = [await call_rank(manager, rank, "audit") for rank in range(dp_size)]
+            owner = next(
+                (state for state in states if session in state["sessions"]["attached"]),
+                None,
+            )
+            if owner is None:
+                raise HTTPException(status_code=409, detail="unknown session")
+            target = int(owner["sessions"]["published"].get(session, 0))
+            for rank in range(dp_size):
+                if rank == owner["rank"]:
+                    continue
+                result = await call_rank(
+                    manager, rank, "publish_echo", session=session, version=target
+                )
+                applied = int((result or {}).get("version") or 0)
+                if applied != target:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"rank {rank} applied {applied}, expected {target}",
+                    )
+            await call_rank(manager, owner["rank"], "publish_confirm", session=session)
+            return {"session": session, "version": target}
+
+        app.add_api_route("/memt/invalidation/confirm", confirm, methods=["POST"])

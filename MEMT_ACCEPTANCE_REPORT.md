@@ -9,7 +9,7 @@
 | --- | --- |
 | 八条 GPU 验收（T1–T8） | **未运行** |
 | Linux + GPU 环境 | **不可用**：本机 Windows，`import sglang` 失败（POSIX `resource`） |
-| CPU 单测 `test/registered/unit/memory` | 39 passed（**不是**验收证据） |
+| CPU 单测 `test/registered/unit/memory` | 47 passed（**不是**验收证据） |
 | 验收测试可收集、可执行 | 是：`pytest test/memt -v`，缺环境时按原因 skip |
 
 ## 2. 本轮新增的两个能力
@@ -54,12 +54,21 @@ Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `
    `published_version` 放进回执；`echo_publish(session, version)` 取 `max(本地, 目标)`，
    单调不回退，并把新版本写进 streaming cache 的 `memory_versions`，旧 slot 随即被
    `discard_slot` 回收。
-2. tokenizer 侧拦截 publish 成功的回执：**不再 `create_task` 后立刻交付**，而是交给
-   `_echo_and_confirm`，逐个 rank 发 `publish_echo` 并**校验返回版本 == 目标版本**，
-   全部通过后才 `channel.receive(message)`。
-3. 任一 rank 超时/异常/版本不一致：回执改为 `ok=False`（`error="publish echo failed: ..."`），
-   publish **不报告为成功**，会话门控保持阻塞，等客户端重试 publish 或 abort。
-4. 单 DP rank 时循环为空，不产生额外等待；同一 rid 只交付一次（交付在 `finally`）。
+2. **状态机**：`note_publish` 只做"升版本 + 进入 `invalidation_pending`"，并不放行；
+   `confirm_invalidation` 收到后才清除。准入在 `publishing`、`pending_commit`、
+   `invalidation_pending` 三者任一命中时都拒绝。
+3. tokenizer 侧拦截 publish 成功回执：交给 `_echo_and_confirm`，逐 rank 发
+   `publish_echo` 并**校验返回版本 == 目标版本**，全部通过后向 owner 发
+   `publish_confirm`，最后才 `channel.receive(message)`。
+4. 任一 rank 超时/异常/版本不一致：回执 `ok=False`，owner **停留在
+   `invalidation_pending`**（不回到 READY）；恢复方式是
+   `POST /memt/invalidation/confirm?session=...`，只重试失效、不重跑 MemT 事务
+   （Memo：已发布的 transaction 已被 MemT 删除，重发 publish 无意义）。
+5. 远端 `publish_echo` 与 `publish_confirm` 走 `_run_audit_control`：与 MemT 控制同样的
+   `forward_stream.synchronize()` + 流上下文，并 abort 该会话在该 rank 上仍在跑的请求——
+   用旧状态算出的行不允许在版本切换后落地。
+6. `dp_size == 1` 时循环为空但仍会 `publish_confirm`；无 event loop 且 `dp_size > 1` 时
+   直接 `ok=False`，不再交付假成功；同一 rid 只交付一次（`finally`）。
 
 这不是"publish 前置屏障"——前置屏障会在 MemT 按 rank 顺序下发时死锁，已避免。
 
@@ -75,6 +84,11 @@ Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `
 | F | publish 回声用 `create_task` 启动后立即交付回执，屏障实际不存在 | **已修**：回执由 `_echo_and_confirm` 在全部 rank 确认后交付，失败则 `ok=False` |
 | G | `memt-audit-v1:` 未进入 `dispatch_memory_control`，审计请求落到普通分支 | **已修**：`routes_memory_control()` 同时识别两种前缀，`dispatch_control` 内再分流 |
 | H | Lazy Mamba 的 `-1` 被当成已分配 slot，审计虚高 | **已修**：`counts.count_buffer_slots` 统一按 `(buffer != -1)` 计数，与释放路径同口径；单测覆盖三种 buffer 状态 |
+| I | 远端 `publish_echo` 不经过 forward stream 同步 | **已修**：`_run_audit_control` 与 MemT 控制走同一同步（`stream.synchronize()` + `torch.cuda.stream`），并在 `invalidation_pending` 期间 abort 该会话正在跑的请求 |
+| J | publish 成功但回声失败后，owner 已经解除门控 | **已修**：新增 `invalidation_pending` 状态；publish 成功只升版本并进入该状态，必须收到 `publish_confirm` 才放行；失败停留在该状态（fail-closed），并提供 `POST /memt/invalidation/confirm` 独立重试失效（不再重跑 MemT 事务） |
+| K | 跨版本请求把旧状态算出的 KV 存成新版本 | **已修**：准入时记录 `admission_versions[rid]`，完成时若版本已变则丢弃该请求的 KV 并回收到 allocator，不缓存 |
+| L | 无 event loop 且 `dp_size > 1` 时直接交付成功回执 | **已修**：该分支改为 `ok=False`（fail-closed）；仅 `dp_size == 1` 直接交付 |
+| M | `/memt/audit` 用 `Any` 声明参数、且可能因 capabilities 已存在而永不安装 | **已修**：改用 `fastapi.Request`；两个路由各自独立幂等，且在 capabilities 提前返回之前安装 |
 
 ## 4. 验收用例与判定条件
 
@@ -117,8 +131,9 @@ pytest sglang-0.5.16/test/memt -v
 3. **`kv.available` 不是严格守恒**：分页 allocator 会保留整页，回收后 `available` 可能以页为单位变化，
    所以 T5/T6 断言"回到基线 + 守恒"，而不是逐 token 相等。
 4. **CUDA Graph slot 所有权、混批隔离**未单独取证，只由 T4/T7 的守恒与会话级结论间接覆盖。
-5. **回声失败会让 publish 失败，但状态由客户端决定**：`publish` 已在本 rank 成功、回声失败时，
-   回执为 `ok=False`，会话仍阻塞；客户端应重试 publish（幂等回声）或 abort。SGLang 不做自动回滚。
+5. **失效重试由运维/客户端触发**：回声失败时 owner 停在 `invalidation_pending`，需调用
+   `POST /memt/invalidation/confirm`（token 保护）重试；SGLang 不做后台自动重试，
+   也不自动回滚已发布的 memory。
 
 ## 7. 本阶段改动清单
 
@@ -126,13 +141,13 @@ pytest sglang-0.5.16/test/memt -v
 | --- | --- |
 | `srt/memory/mount.py` | fail-closed retirement、`on_native_opened`、`published` 计数、`echo_publish(version)`、`audit` |
 | `srt/memory/counts.py` | 新增：slot 计数规则的唯一来源（Lazy `-1` 与普通 buffer 同口径） |
-| `srt/memory/control.py` | `AUDIT_PREFIX` 路由、`audit_state`（KV 归属分解）、`publish_echo`、`call_rank`、publish 版本屏障、`/memt/audit`（token 保护） |
+| `srt/memory/control.py` | 审计路由（`Request` 类型、独立幂等、token）、`invalidation/confirm`、publish 版本屏障、`_run_audit_control`（forward stream 同步 + fence） |
 | `srt/session/session_controller.py` | `on_session_opened` 钩子；钩子失败时删除已建会话并返回 `success=False` |
-| `srt/session/streaming_session.py` | `session_held_mamba_slots` 按 `counts` 规则计数 |
+| `srt/session/streaming_session.py` | `session_held_mamba_slots` 按 `counts` 规则计数；`admission_versions` 使跨版本请求的 KV 被丢弃而非误缓存 |
 | `srt/entrypoints/http_server.py` | 挂载时传入 tokenizer manager |
 | `srt/managers/scheduler.py` | 接线 `on_session_opened`；`dispatch_memory_control` 接受两种前缀 |
 | `test/memt/*` | T1–T8 + fixture + 审计断言（T4 逐轮前后对比、T6 TTL 审计、T8 版本严格相等） |
-| `test/registered/unit/memory/*` | 新增 7 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由） |
+| `test/registered/unit/memory/*` | 新增 8 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控） |
 | `MEMT_ACCEPTANCE_REPORT.md` | 本报告，已随代码提交到 `sglangtrae` |
 
 未触碰 `main`，未修改 MemT 源码，未做无关重构。
