@@ -88,6 +88,25 @@ class TestRelease(CustomTestCase):
 
         self.assertFalse(session._inflight)
 
+    def test_terminal_abort_after_retract_releases_session_but_keeps_last_turn(self):
+        req = _req(FINISH_ABORT(), [])
+        session = Session(
+            capacity_of_str_len=128,
+            session_id="streaming-session",
+            streaming=True,
+        )
+        previous_turn = SimpleNamespace(rid="previous-turn")
+        session.turns[previous_turn.rid] = previous_turn
+        session._inflight = True
+        req.session = session
+
+        retirer = release_only_retirer(tree_cache=MagicMock())
+        retirer.send_abort_output = lambda abort_req, req: None
+        retirer.abort_retracted(req, reason=FINISH_ABORT("cancelled"))
+
+        self.assertFalse(session._inflight)
+        self.assertIs(session.turns[previous_turn.rid], previous_turn)
+
 
 class TestPenaltyIndexExit(CustomTestCase):
     def _penalized(self, finished_reason):
