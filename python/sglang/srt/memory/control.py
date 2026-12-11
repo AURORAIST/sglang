@@ -162,9 +162,19 @@ def memory_identity(model_config: Any, server_args: Any) -> dict:
 
 
 def install_http_routes(http_server: Any, model_config: Any, server_args: Any):
-    """Mount ``/memt/*`` on the running app, before it starts serving."""
+    """Mount ``/memt/*`` on the running app, before it starts serving.
+
+    Idempotent: MemT's own launcher installs the same protocol before handing
+    over to ``launch_server``, and a second middleware layer would admit every
+    generate request twice.
+    """
     from memt_sglang.runtime.http import install_http
 
+    app = getattr(http_server, "app", None)
+    if app is not None and any(
+        getattr(route, "path", None) == "/memt/capabilities" for route in app.routes
+    ):
+        return None
     identity = memory_identity(model_config, server_args)
     dp_size = int(getattr(server_args, "dp_size", 1) or 1)
     return install_http(http_server, identity, dp_size=dp_size)

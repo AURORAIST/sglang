@@ -7,8 +7,12 @@ The shapes are the only geometry SGLang needs; everything else stays in MemT.
 
 from __future__ import annotations
 
+import logging
+import os
 from collections.abc import Mapping
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 MEMORY_SECTION = "memt"
 RUNTIME_SECTION = "memt_runtime"
@@ -64,4 +68,33 @@ def memory_server_enabled(model_config: Any) -> bool:
             "The HF config declares matrix memory but memt_sglang is not installed; "
             "install the MemT inference package (read-only dependency)"
         ) from error
+    return True
+
+
+def apply_server_defaults(server_args: Any) -> bool:
+    """Put a memory server into the only configuration it can be correct in.
+
+    Runs in the parent process before any worker is spawned, so the decisions
+    are the ones every worker starts from.
+    """
+    if not declares_memory(getattr(server_args, "model_config", None)):
+        return False
+    if not os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE"):
+        # The model implementation lives in the MemT package, not in sglang.
+        os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "memt_sglang.models"
+    if not getattr(server_args, "disable_radix_cache", False):
+        raise ValueError(
+            "A matrix memory server requires --disable-radix-cache: a shared "
+            "prefix would outlive the memory state its KV rows were built from"
+        )
+    if getattr(server_args, "chunked_prefill_size", -1) not in (-1, None):
+        logger.warning(
+            "Matrix memory commits are one complete prefill; chunked prefill is disabled"
+        )
+        server_args.chunked_prefill_size = -1
+    if not getattr(server_args, "enable_streaming_session", False):
+        logger.warning(
+            "Matrix memory without --enable-streaming-session: no KV is retained, so "
+            "every turn starts from an empty cache and a publish frees nothing"
+        )
     return True

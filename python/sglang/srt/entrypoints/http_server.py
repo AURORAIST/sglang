@@ -2688,6 +2688,11 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    # Memory models must be launched under their own policy before any worker
+    # exists, otherwise every worker would have to rediscover it.
+    from sglang.srt.memory.config import apply_server_defaults
+
+    apply_server_defaults(server_args)
     # Launch subprocesses
     (
         tokenizer_manager,
