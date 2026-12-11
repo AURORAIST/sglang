@@ -9,7 +9,7 @@
 | --- | --- |
 | 八条 GPU 验收（T1–T8） | **未运行** |
 | Linux + GPU 环境 | **不可用**：本机 Windows，`import sglang` 失败（POSIX `resource`） |
-| CPU 单测 `test/registered/unit/memory` | 47 passed（**不是**验收证据） |
+| CPU 单测 `test/registered/unit/memory` | 48 passed（**不是**验收证据） |
 | 验收测试可收集、可执行 | 是：`pytest test/memt -v`，缺环境时按原因 skip |
 
 ## 2. 本轮新增的两个能力
@@ -89,6 +89,10 @@ Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `
 | K | 跨版本请求把旧状态算出的 KV 存成新版本 | **已修**：准入时记录 `admission_versions[rid]`，完成时若版本已变则丢弃该请求的 KV 并回收到 allocator，不缓存 |
 | L | 无 event loop 且 `dp_size > 1` 时直接交付成功回执 | **已修**：该分支改为 `ok=False`（fail-closed）；仅 `dp_size == 1` 直接交付 |
 | M | `/memt/audit` 用 `Any` 声明参数、且可能因 capabilities 已存在而永不安装 | **已修**：改用 `fastapi.Request`；两个路由各自独立幂等，且在 capabilities 提前返回之前安装 |
+| N | Echo 的 fence 只搜 `running_batch`，漏掉 `last_batch` / `running_mbs` / `mbs` / 等待队列 | **已修**：按 `Scheduler.abort_request` 的同一口径枚举（`pp_size==1` 用 running+last，否则用 microbatch 列表），并覆盖 `waiting_queue` |
+| O | 跨版本分支只 `release_session`，未交接请求自身的 KV、未清请求引用、未收尾 session | **已修**：先把请求的 native 状态交给 slot（必要时先丢弃别人的 slot），`release_session` 只释放一次；随后 `_detach_native_state(req)`，并按终态调用 `finish_req` / `abort_req` |
+| P | `_record_admission` 直接取 `tree_cache`，嵌套 cache 下记录不到；终态请求的记录不清理 | **已修**：统一走 `_streaming_cache()`；`retire()` 的 finally 里 `_forget_admission(rid)`，覆盖 abort / 排队取消 |
+| Q | `_run_audit_control` 操作后缺少再次 `stream.synchronize()` | **已修**：与 `execute_control` 一致的前后同步，避免释放未排空就回 ACK |
 
 ## 4. 验收用例与判定条件
 
@@ -143,11 +147,11 @@ pytest sglang-0.5.16/test/memt -v
 | `srt/memory/counts.py` | 新增：slot 计数规则的唯一来源（Lazy `-1` 与普通 buffer 同口径） |
 | `srt/memory/control.py` | 审计路由（`Request` 类型、独立幂等、token）、`invalidation/confirm`、publish 版本屏障、`_run_audit_control`（forward stream 同步 + fence） |
 | `srt/session/session_controller.py` | `on_session_opened` 钩子；钩子失败时删除已建会话并返回 `success=False` |
-| `srt/session/streaming_session.py` | `session_held_mamba_slots` 按 `counts` 规则计数；`admission_versions` 使跨版本请求的 KV 被丢弃而非误缓存 |
+| `srt/session/streaming_session.py` | `session_held_mamba_slots` 按 `counts` 规则计数；`admission_versions` 使跨版本请求的 KV 被丢弃而非误缓存，并正确交接/释放/收尾 |
 | `srt/entrypoints/http_server.py` | 挂载时传入 tokenizer manager |
 | `srt/managers/scheduler.py` | 接线 `on_session_opened`；`dispatch_memory_control` 接受两种前缀 |
 | `test/memt/*` | T1–T8 + fixture + 审计断言（T4 逐轮前后对比、T6 TTL 审计、T8 版本严格相等） |
-| `test/registered/unit/memory/*` | 新增 8 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控） |
+| `test/registered/unit/memory/*` | 新增 9 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控、admission 版本记录） |
 | `MEMT_ACCEPTANCE_REPORT.md` | 本报告，已随代码提交到 `sglangtrae` |
 
 未触碰 `main`，未修改 MemT 源码，未做无关重构。

@@ -298,7 +298,7 @@ class SessionMemory:
         holding rows computed against the superseded state; the streaming cache
         drops them instead of caching them under the new version.
         """
-        cache = getattr(self.scheduler, "tree_cache", None)
+        cache = self._streaming_cache()
         versions = getattr(cache, "admission_versions", None)
         if versions is not None:
             versions[rid] = self.published.get(session_id, 0)
@@ -361,6 +361,9 @@ class SessionMemory:
                 self.pending_commit.add(record.request.session)
         finally:
             self._retiring.discard(rid)
+            # Terminal requests that never reach the streaming save path (queue
+            # cancels, aborts) must not leave an admission record behind.
+            self._forget_admission(rid)
 
     # -- internals --
 
@@ -403,6 +406,12 @@ class SessionMemory:
         from sglang.srt.memory.control import execute_control
 
         return execute_control(self.scheduler, envelope)
+
+    def _forget_admission(self, rid: str) -> None:
+        cache = self._streaming_cache()
+        versions = getattr(cache, "admission_versions", None)
+        if versions is not None:
+            versions.pop(rid, None)
 
     def _stamp_version(self, session_id: str, version: Optional[int]) -> None:
         cache = self._streaming_cache()

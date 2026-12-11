@@ -336,11 +336,27 @@ class StreamingSession(BasePrefixCache):
         admitted = self.admission_versions.pop(req.rid, None)
         if admitted is not None and current is not None and admitted != current:
             # The session's state was published over while this request ran, so
-            # its rows belong to a state nobody may read again. Return the
-            # capacity instead of caching rows that would look current.
+            # its rows belong to a state nobody may read again. Hand this
+            # request's native state to the slot and release it once, so the
+            # pool rows go back exactly where they came from.
+            slot = self.slots.get(session_id)
+            if slot is not None and (
+                slot.req_pool_idx is None or slot.req_pool_idx != req.req_pool_idx
+            ):
+                # A different row: releasing it and this request's row in one
+                # slot would free the former without returning the latter.
+                self.discard_slot(session_id)
+                slot = None
+            is_first = slot is None
+            if is_first:
+                slot = self._new_slot(session_id)
+            slot.save_from_req(req, is_first=is_first)
             self.release_session(session_id)
-            if isinstance(reason := (req.finished_reason or req.to_finish), FINISH_ABORT):
+            _detach_native_state(req)
+            if isinstance(req.finished_reason or req.to_finish, FINISH_ABORT):
                 session.abort_req(req)
+            else:
+                session.finish_req(req)
             return True
         slot = self.slots.get(session_id)
         # A slot whose rows this request did not adopt still owns KV, Mamba

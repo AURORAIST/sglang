@@ -219,25 +219,51 @@ def _run_audit_control(scheduler: Any, envelope: dict) -> Any:
         context = torch.cuda.stream(stream)
     with context:
         if memory is None:
-            return {"version": int(envelope.get("version") or 0), "fenced": []}
-        if action == "publish_echo":
+            result = {"version": int(envelope.get("version") or 0), "fenced": []}
+        elif action == "publish_echo":
             version = memory.echo_publish(session, envelope.get("version"))
             # A turn still running on the superseded state cannot be allowed to
             # finish and cache its rows as the new version.
-            return {"version": version, "fenced": _fence_session_requests(scheduler, session)}
-        return {"version": memory.confirm_invalidation(session), "fenced": []}
+            result = {
+                "version": version,
+                "fenced": _fence_session_requests(scheduler, session),
+            }
+        else:
+            result = {"version": memory.confirm_invalidation(session), "fenced": []}
+    if stream is not None:
+        # Stamping a version can discard slots, which frees pool rows; the ack
+        # must not leave before that release is ordered on the stream.
+        stream.synchronize()
+    return result
 
 
 def _fence_session_requests(scheduler: Any, session: str) -> list:
-    """Abort in-flight requests that were computed against the old state."""
+    """Abort in-flight requests that were computed against the old state.
+
+    The enumeration mirrors ``Scheduler.abort_request``: overlap keeps the
+    previous batch, pipeline parallel keeps one batch per microbatch, and a
+    queued request has not run yet but would still be admitted under the old
+    version. Searching only ``running_batch`` would miss all of those.
+    """
     from sglang.srt.managers.io_struct import AbortReq
 
-    rids = [
-        req.rid
-        for req in getattr(getattr(scheduler, "running_batch", None), "reqs", ())
-        if getattr(getattr(req, "session", None), "session_id", None) == session
-        and not getattr(req, "finished", lambda: False)()
-    ]
+    batches = (
+        [getattr(scheduler, "running_batch", None), getattr(scheduler, "last_batch", None)]
+        if getattr(scheduler.ps, "pp_size", 1) == 1
+        else [*scheduler.running_mbs, *scheduler.mbs]
+    )
+    rids = []
+    for batch in batches:
+        for req in getattr(batch, "reqs", ()):
+            if getattr(getattr(req, "session", None), "session_id", None) != session:
+                continue
+            if req.finished() or req.rid in rids:
+                continue
+            rids.append(req.rid)
+    for req in getattr(scheduler, "waiting_queue", ()):
+        if getattr(getattr(req, "session", None), "session_id", None) == session:
+            if not req.finished() and req.rid not in rids:
+                rids.append(req.rid)
     for rid in rids:
         scheduler.abort_request(AbortReq(rid=rid))
     return rids
