@@ -9,7 +9,7 @@
 | --- | --- |
 | 八条 GPU 验收（T1–T8） | **未运行** |
 | Linux + GPU 环境 | **不可用**：本机 Windows，`import sglang` 失败（POSIX `resource`） |
-| CPU 单测 `test/registered/unit/memory` | 52 passed（**不是**验收证据） |
+| CPU 单测 `test/registered/unit/memory` | 53 passed（**不是**验收证据） |
 | 验收测试可收集、可执行 | 是：`pytest test/memt -v`，缺环境时按原因 skip |
 
 ## 2. 本轮新增的两个能力
@@ -95,6 +95,7 @@ Lazy Mamba 的 ping-pong buffer 用 `-1` 表示未分配，`session_slots` 与 `
 | Q | `_run_audit_control` 操作后缺少再次 `stream.synchronize()` | **已修**：与 `execute_control` 一致的前后同步，避免释放未排空就回 ACK |
 | R | Echo 的 fence 未覆盖 `scheduler.chunked_req`（它在所有 batch 之外） | **已修**：单独枚举并 abort；单测覆盖 running/last/waiting/chunked 与 PP microbatch |
 | S | PD Disaggregation 下 publish 门控无法覆盖跨 rank 转移队列 | **已明确拒绝**：`apply_server_defaults` 在启动期对记忆模型直接报错，而不是默认"没有这类请求" |
+| T | 等待 grammar 编译的请求在 `grammar_manager.grammar_queue` 里，不属于任何 batch，也不一定在 waiting queue | **已修**：fence 一并枚举该队列（过滤 finished / 他会话 / 重复 rid），统一走 `abort_request`；单测覆盖 |
 
 ## 4. 验收用例与判定条件
 
@@ -165,7 +166,7 @@ pytest sglang-0.5.16/test/memt -v
 | `srt/entrypoints/http_server.py` | 挂载时传入 tokenizer manager |
 | `srt/managers/scheduler.py` | 接线 `on_session_opened`；`dispatch_memory_control` 接受两种前缀 |
 | `test/memt/*` | T1–T8 + fixture + 审计断言（T4 逐轮前后对比、T6 TTL 审计、T8 版本严格相等） |
-| `test/registered/unit/memory/*` | 新增 10 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控、admission 版本记录、fence 范围） |
+| `test/registered/unit/memory/*` | 新增 11 个单测（fail-closed、控制面挂载、回声失效、审计字段、open 回滚、lazy 计数、前缀路由、invalidation 门控、admission 版本记录、fence 范围含 grammar 队列） |
 | `MEMT_ACCEPTANCE_REPORT.md` | 本报告，已随代码提交到 `sglangtrae` |
 
 未触碰 `main`，未修改 MemT 源码，未做无关重构。

@@ -264,6 +264,17 @@ def _fence_session_requests(scheduler: Any, session: str) -> list:
         if getattr(getattr(req, "session", None), "session_id", None) == session:
             if not req.finished() and req.rid not in rids:
                 rids.append(req.rid)
+    # Requests waiting for a grammar to compile are queued by the grammar
+    # manager, not by the scheduler, so they are in no batch and not necessarily
+    # in the waiting queue yet.
+    grammar_manager = getattr(scheduler, "grammar_manager", None)
+    for req in getattr(grammar_manager, "grammar_queue", ()):
+        if (
+            not req.finished()
+            and getattr(getattr(req, "session", None), "session_id", None) == session
+            and req.rid not in rids
+        ):
+            rids.append(req.rid)
     # A chunked prefill is held outside every batch by the scheduler itself, so
     # it is invisible to the enumeration above.
     chunked = getattr(scheduler, "chunked_req", None)
