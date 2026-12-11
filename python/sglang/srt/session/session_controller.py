@@ -69,6 +69,10 @@ class Session:
         self.committed_origin_len: Optional[int] = None
         self.committed_unpadded_len: Optional[int] = None
         self.committed_fill_len: Optional[int] = None
+        # Optional external runtime ownership. Ordinary SGLang sessions leave
+        # this unset and never trigger lifecycle observers.
+        self.lifecycle_context: Optional[dict] = None
+        self.lifecycle_closed: bool = False
 
     def is_timed_out(self) -> bool:
         if self.timeout is None:
@@ -597,6 +601,51 @@ class SessionController:
         self.share_history_supported = share_history_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
+        self._lifecycle_observers = []
+
+    def register_lifecycle_observer(self, observer) -> None:
+        """Register an optional owner for explicitly managed sessions.
+
+        Observers implement on_session_open(session, context) and
+        on_session_close(session, context). Sessions opened without a
+        lifecycle_context are invisible to observers, preserving native
+        SGLang behavior.
+        """
+        if observer not in self._lifecycle_observers:
+            self._lifecycle_observers.append(observer)
+
+    def unregister_lifecycle_observer(self, observer) -> None:
+        if observer in self._lifecycle_observers:
+            self._lifecycle_observers.remove(observer)
+
+    def _notify_session_open(self, session: Session) -> None:
+        context = session.lifecycle_context
+        if context is None:
+            return
+        notified = []
+        try:
+            for observer in self._lifecycle_observers:
+                callback = getattr(observer, "on_session_open", None)
+                if callback is not None:
+                    notified.append(observer)
+                    callback(session, context)
+        except BaseException:
+            # Roll back every observer reached, including the one that failed.
+            for observer in reversed(notified):
+                rollback = getattr(observer, "on_session_open_rollback", None)
+                if rollback is not None:
+                    rollback(session, context)
+            raise
+
+    def _notify_session_close(self, session: Session) -> None:
+        context = session.lifecycle_context
+        if context is None or session.lifecycle_closed:
+            return
+        for observer in self._lifecycle_observers:
+            callback = getattr(observer, "on_session_close", None)
+            if callback is not None:
+                callback(session, context)
+        session.lifecycle_closed = True
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self.sessions
@@ -604,7 +653,12 @@ class SessionController:
     def get(self, session_id: str) -> Optional[Session]:
         return self.sessions.get(session_id)
 
-    def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
+    def open(
+        self,
+        recv_req: OpenSessionReqInput,
+        *,
+        lifecycle_context: Optional[dict] = None,
+    ) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
         if session_id in self.sessions:
             logger.warning(f"session id {session_id} already exist, cannot open.")
@@ -613,13 +667,20 @@ class SessionController:
             logger.warning("session id is None, cannot open.")
             return OpenSessionReqOutput(session_id=session_id, success=False)
         else:
-            self.sessions[session_id] = Session(
+            session = Session(
                 recv_req.capacity_of_str_len,
                 session_id,
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
                 share_history_supported=self.share_history_supported,
             )
+            session.lifecycle_context = lifecycle_context
+            self.sessions[session_id] = session
+            try:
+                self._notify_session_open(session)
+            except BaseException:
+                self.sessions.pop(session_id, None)
+                raise
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
             )
@@ -666,6 +727,9 @@ class SessionController:
 
         self.tree_cache.release_radix_session(session_id)
         self.tree_cache.release_session(session_id)
+        # Deferred closes reach this point only after the last native reader
+        # retires, so external state is released at actual close completion.
+        self._notify_session_close(session)
         del self.sessions[session_id]
         log_info_on_rank0(
             logger, f"Session closed: {session_id} (active={len(self.sessions)})"
