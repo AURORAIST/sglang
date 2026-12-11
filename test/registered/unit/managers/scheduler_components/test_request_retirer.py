@@ -14,6 +14,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.sampling import sampling_params_pool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
+from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope
@@ -75,18 +76,17 @@ class TestRelease(CustomTestCase):
     def test_abort_releases_streaming_session_admission(self):
         calls = []
         req = _req(FINISH_ABORT(), calls)
-        session = req.session
+        session = Session(
+            capacity_of_str_len=128,
+            session_id="streaming-session",
+            streaming=True,
+        )
         session._inflight = True
+        req.session = session
 
-        def abort_session():
-            session._inflight = False
-            calls.append("session")
-
-        session.abort_req = abort_session
         self._release(req, calls, verb="abort")
 
         self.assertFalse(session._inflight)
-        self.assertEqual(calls.count("session"), 1)
 
 
 class TestPenaltyIndexExit(CustomTestCase):
