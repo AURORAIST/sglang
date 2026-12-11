@@ -216,6 +216,40 @@ def test_preabort_detaches_session_and_preserves_slot():
     assert result.device_prefix_len == 0
 
 
+@pytest.mark.parametrize(
+    "empty, expected",
+    [
+        ([True, True], [[5]]),
+        ([True, False], [[5], [6]]),
+        ([False, False], [[5], [6], [7]]),
+    ],
+)
+def test_release_session_frees_only_owned_mamba_slots(empty, expected):
+    """Session teardown returns the main Mamba slot and only live ping-pong slots."""
+    allocator = _FakeAllocator()
+    cache = StreamingSession(
+        SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(state_slots=allocator),
+            unlock=lambda lock: None,
+        )
+    )
+    cache.slots["session-a"] = SessionSlot(
+        kv=ReqKvInfo(
+            mamba_pool_idx=torch.tensor([5]),
+            mamba_ping_pong_track_buffer=torch.tensor(
+                [-1 if empty[0] else 6, -1 if empty[1] else 7]
+            ),
+            mamba_ping_pong_empty=empty,
+        )
+    )
+
+    cache.release_session("session-a")
+    cache.release_session("session-a")
+
+    assert "session-a" not in cache.slots
+    assert [indices.tolist() for indices in allocator.freed] == expected
+
+
 def test_trim_overshoot_postcondition():
     """Every per-request KV cursor is capped at origin + finished_len and the
     tail past it is freed."""

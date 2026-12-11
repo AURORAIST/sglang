@@ -72,6 +72,22 @@ class TestRelease(CustomTestCase):
         self.assertEqual(list(queue), [other])
         self.assertIsNone(req.owner_list)
 
+    def test_abort_releases_streaming_session_admission(self):
+        calls = []
+        req = _req(FINISH_ABORT(), calls)
+        session = req.session
+        session._inflight = True
+
+        def abort_session():
+            session._inflight = False
+            calls.append("session")
+
+        session.abort_req = abort_session
+        self._release(req, calls, verb="abort")
+
+        self.assertFalse(session._inflight)
+        self.assertEqual(calls.count("session"), 1)
+
 
 class TestPenaltyIndexExit(CustomTestCase):
     def _penalized(self, finished_reason):
