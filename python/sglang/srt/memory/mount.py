@@ -132,6 +132,23 @@ class SessionMemory:
             return
         self.close(session_id, native_released=True)
 
+    def on_native_opened(self, session_id: str) -> None:
+        """Hook for ``SessionController`` when a session starts existing.
+
+        MemT's control plane opens the native session itself for a client's
+        ``create``, and that path never passes through ``Scheduler.open_session``.
+        Attaching here keeps "a session exists ⇒ it has memory state" true for
+        both entry points instead of only for clients that call ``/open_session``.
+        """
+        if session_id in self.versions:
+            return
+        try:
+            self.attach(session_id, native_opened=False)
+        except Exception as error:  # memory state must not break the open path
+            logger.warning(
+                "Memory attach failed for opened session %s: %s", session_id, error
+            )
+
     def note_publish(self, session_id: str) -> Optional[int]:
         """Record a published memory version; invalidates older KV rows."""
         if session_id not in self.versions:
@@ -272,6 +289,12 @@ class SessionMemory:
                 self.pending_commit.add(record.request.session)
         except Exception as error:  # never let retirement break the scheduler loop
             logger.warning("Memory request retire failed for %s: %s", rid, error)
+            if record.request.operation == "commit":
+                # Fail closed. The forward may have run, so the candidate could
+                # exist; without a successful fence there is no proof it does
+                # not. The session stays unreadable until an explicit publish
+                # succeeds or the session is closed.
+                self.pending_commit.add(record.request.session)
         finally:
             self._retiring.discard(rid)
 

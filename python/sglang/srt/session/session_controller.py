@@ -371,6 +371,7 @@ class SessionController:
         # Invoked once a native session and its retained KV are fully gone.
         # Session memory is released from here, never the other way round.
         self.on_session_closed: Optional[Callable[[str], None]] = None
+        self.on_session_opened: Optional[Callable[[str], None]] = None
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self.sessions
@@ -396,6 +397,11 @@ class SessionController:
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
             )
+            if self.on_session_opened is not None:
+                # A session may also be opened by a component that is not the
+                # scheduler (memory control opens KV for a client-created
+                # session); the observer keeps that path symmetrical with close.
+                self.on_session_opened(session_id)
             return OpenSessionReqOutput(session_id=session_id, success=True)
 
     def close(self, recv_req: CloseSessionReqInput):

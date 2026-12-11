@@ -983,6 +983,9 @@ class Scheduler(
         self.memory = self.create_session_memory()
         if self.memory is not None:
             self.session_controller.on_session_closed = self.memory.on_native_closed
+            # A client-created memory session opens its KV from the control
+            # plane, not from `open_session`; both paths must attach memory.
+            self.session_controller.on_session_opened = self.memory.on_native_opened
         self.forward_sleep_time = None
         self._engine_paused = False
 
