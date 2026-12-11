@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import status
+from conftest import audit_ranks, status
 
 TURN = "Remember this fact: the access code is 4417."
 QUERY = "What is the access code?"
@@ -26,6 +26,16 @@ def test_t8_publish_is_visible_on_every_rank(dp_client, dp_server):
 
         published = status(dp_client, session)
         assert published["has_memory"] is True
+
+        ranks = audit_ranks(dp_server)
+        owners = [rank for rank in ranks if session in rank["sessions"]["attached"]]
+        assert len(owners) == 1, "memory state must live on exactly one rank"
+        # The publish echo invalidates KV on every other rank, so none of them
+        # may still hold rows built before the publish.
+        for rank in ranks:
+            assert rank["sessions"]["published"].get(session, 0) >= 1, (
+                f"rank {rank['rank']} never applied the publish"
+            )
 
         # The HTTP layer may route each request to a different rank; every one
         # of them must answer from the published state.

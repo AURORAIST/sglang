@@ -182,3 +182,13 @@ def status(client, session_id: str) -> dict:
     """The session's own account of its state, as the protocol reports it."""
     with client.lease(session_id) as lease:
         return client.control(session_id, "status", lease=lease)
+
+
+def audit_ranks(server: Server) -> list[dict]:
+    """Per-rank allocator and session accounting (read-only endpoint)."""
+    payload = _get(server.base_url, "/memt/audit")
+    return payload["ranks"]
+
+
+def audit(server: Server) -> dict:
+    return audit_ranks(server)[0]

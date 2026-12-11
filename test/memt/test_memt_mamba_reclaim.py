@@ -1,36 +1,20 @@
 """T4/T7: nothing leaks across aborts, and sessions do not share state.
 
-The allocator-level accounting the review asks for (mamba alloc/free counts,
-double-free detection) is not reachable from outside the scheduler process, so
-this file records what the public surface can prove and fails loudly instead of
-pretending. See MEMT_ACCEPTANCE_REPORT.md, "not run".
+Resource state comes from ``/memt/audit``: the allocator's own view (total,
+available, in use) plus who holds the slots (session slots vs requests). A
+leak shows up as ``in_use > session_slots + req_slots`` or as free capacity that
+never comes back after the owner is gone.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from conftest import status
+from conftest import audit, status
 
 TURN_A = "Remember this fact: the access code is 4417."
 TURN_B = "Remember this fact instead: the access code is 9021."
 QUERY = "What is the access code?"
-
-
-class Budget:
-    """Observable resource state around a scheduled cycle."""
-
-    def __init__(self, server):
-        self.server = server
-        self.token_usage = server.metric("sglang:token_usage")
-        self.running = server.metric("sglang:num_running_reqs")
-
-    def assert_no_growth(self, tolerance: float = 0.02) -> None:
-        assert self.server.metric("sglang:num_running_reqs") == 0
-        usage = self.server.metric("sglang:token_usage")
-        assert usage <= self.token_usage + tolerance, (
-            f"KV occupancy grew across aborted turns: {self.token_usage} -> {usage}"
-        )
 
 
 @pytest.fixture()
@@ -45,22 +29,40 @@ def begin(client):
     return start
 
 
+def assert_conserved(state: dict) -> None:
+    mamba = state.get("mamba")
+    if mamba is None:
+        pytest.skip("this model has no mamba pools")
+    assert mamba["in_use"] == mamba["session_slots"] + mamba["req_slots"], (
+        "mamba slots are held by nobody: "
+        f"in_use={mamba['in_use']} session={mamba['session_slots']} "
+        f"req={mamba['req_slots']}"
+    )
+
+
 def test_t4_aborted_commits_do_not_accumulate_state(server, client, session, begin):
-    """T4: abort releases the candidate; the session stays usable."""
-    budget = Budget(server)
+    """T4: abort releases the candidate; no slot is left unowned."""
+    before = audit(server)
+    assert_conserved(before)
+
     for cycle in range(5):
         lease, _ = begin(session, f"{TURN_B} cycle {cycle}")
         client.control(session, "recover", lease=lease)
         client.control(session, "release", lease=lease)
 
-        current = status(client, session)
         from memt_sglang.protocol import TransactionStatus
 
+        current = status(client, session)
         assert current["status"] == TransactionStatus.IDLE, "abort left the transaction open"
-        # Still readable: the abort did not leave a pending publish behind.
         assert client.query(session, QUERY, max_new_tokens=4)
 
-    budget.assert_no_growth()
+        state = audit(server)
+        assert_conserved(state)
+        assert session not in state["sessions"]["pending_commit"]
+        assert session not in state["sessions"]["publishing"]
+
+    after = audit(server)["mamba"]
+    assert after["in_use"] == after["session_slots"] + after["req_slots"]
 
 
 def test_t7_two_sessions_never_share_state(client, session, begin):
@@ -85,7 +87,6 @@ def test_t7_two_sessions_never_share_state(client, session, begin):
 
         assert client.query(session, QUERY, max_new_tokens=8)
         assert client.query(other, QUERY, max_new_tokens=8)
-        # Each session still reports its own state after the other one ran.
         assert status(client, session)["transaction"] == state_a["transaction"]
         assert status(client, other)["transaction"] == state_b["transaction"]
     finally:

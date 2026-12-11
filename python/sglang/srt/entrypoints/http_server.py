@@ -2441,6 +2441,7 @@ def _setup_and_run_http_server(
                 SimpleNamespace(app=app, get_global_state=get_global_state),
                 tokenizer_manager.model_config,
                 server_args,
+                tokenizer_manager,
             )
 
     if server_args.enable_metrics:

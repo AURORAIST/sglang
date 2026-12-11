@@ -11,7 +11,7 @@ import urllib.request
 
 import pytest
 
-from conftest import status
+from conftest import audit, status
 
 QUERY = "Answer with one word: what is the capital of France?"
 TURN = "Remember this fact: the access code is 4417."
@@ -47,8 +47,19 @@ def test_t1_query_turns_inherit_kv_and_memory(client, session):
 
 def test_t6_close_and_ttl_release_everything(server, client, session):
     """T6: an explicit close and a native TTL reap both release the session."""
+    before = audit(server)
     client.query(session, TURN, max_new_tokens=16)
     client.close(session)
+
+    after = audit(server)
+    assert session not in after["sessions"]["attached"], "memory state survived the close"
+    if before.get("mamba") and after.get("mamba"):
+        # Every slot the closed session held went back to the allocator.
+        assert after["mamba"]["available"] >= before["mamba"]["available"]
+        assert after["mamba"]["in_use"] == (
+            after["mamba"]["session_slots"] + after["mamba"]["req_slots"]
+        )
+
     with pytest.raises(Exception):
         # Gone, not idle: MemT no longer knows the session.
         status(client, session)

@@ -15,6 +15,7 @@ below are the ones a request dispatch table and a tokenizer dispatcher call.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -24,6 +25,10 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 _CONTROL_PREFIX = None
+
+# SGLang-owned messages (audit, cross-rank publish echo). They never reach
+# MemT's worker control, which would reject an unknown action.
+AUDIT_PREFIX = "memt-audit-v1:"
 
 
 def control_prefix() -> str:
@@ -39,6 +44,71 @@ def is_control_rid(rid: Optional[str]) -> bool:
     return bool(rid) and rid.startswith(control_prefix())
 
 
+def is_audit_rid(rid: Optional[str]) -> bool:
+    return bool(rid) and rid.startswith(AUDIT_PREFIX)
+
+
+def audit_state(scheduler: Any) -> dict:
+    """Read-only accounting of every pool a session can hold.
+
+    The numbers are the ones a leak check needs: what the allocator says is in
+    use, and who is holding it (session slots vs requests in the batch).
+    """
+    state: dict = {"rank": scheduler.ps.dp_rank or 0}
+    memory = getattr(scheduler, "memory", None)
+    state["sessions"] = memory.audit() if memory is not None else {}
+
+    kv_allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
+    if kv_allocator is not None:
+        state["kv"] = {
+            "total": getattr(kv_allocator, "size", None),
+            "available": kv_allocator.available_size(),
+        }
+
+    mamba = getattr(getattr(scheduler, "req_to_token_pool", None), "mamba_allocator", None)
+    if mamba is not None:
+        total = getattr(mamba, "size", None)
+        available = mamba.available_size()
+        active = _active_pool_idxs(scheduler)
+        state["mamba"] = {
+            "total": total,
+            "available": available,
+            "in_use": None if total is None else total - available,
+            "session_slots": _cache_count(scheduler, active),
+            "req_slots": _req_mamba_slots(scheduler),
+        }
+    return state
+
+
+def _active_pool_idxs(scheduler: Any) -> set:
+    running = getattr(scheduler, "running_batch", None)
+    return {
+        req.req_pool_idx
+        for req in getattr(running, "reqs", ())
+        if getattr(req, "req_pool_idx", None) is not None
+    }
+
+
+def _cache_count(scheduler: Any, active: set) -> Optional[int]:
+    cache = getattr(scheduler, "tree_cache", None)
+    if not hasattr(cache, "session_held_mamba_slots"):
+        cache = getattr(cache, "session", None)
+    counter = getattr(cache, "session_held_mamba_slots", None)
+    return None if counter is None else counter(active)
+
+
+def _req_mamba_slots(scheduler: Any) -> int:
+    total = 0
+    for req in getattr(getattr(scheduler, "running_batch", None), "reqs", ()):
+        index = getattr(req, "mamba_pool_idx", None)
+        if index is not None:
+            total += index.numel()
+        buffer = getattr(req, "mamba_ping_pong_track_buffer", None)
+        if buffer is not None:
+            total += buffer.numel()
+    return total
+
+
 def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
     """Answer a memory control message addressed to this DP rank."""
     from sglang.srt.managers.io_struct import GetInternalStateReqOutput
@@ -46,8 +116,9 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
     rid = recv_req.rid or ""
     rank = scheduler.ps.dp_rank or 0
     result: dict = {"rank": rank, "ok": True, "result": None}
+    prefix = AUDIT_PREFIX if is_audit_rid(rid) else control_prefix()
     try:
-        envelope = json.loads(rid[len(control_prefix()) :])
+        envelope = json.loads(rid[len(prefix) :])
         if not isinstance(envelope, dict) or type(envelope.get("rank")) is not int:
             raise ValueError("Invalid memory control envelope")
     except ValueError as error:
@@ -55,7 +126,13 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
         return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
     if envelope["rank"] == rank:
-        _run_control(scheduler, envelope, result)
+        if is_audit_rid(rid):
+            try:
+                result["result"] = _run_audit(scheduler, envelope)
+            except Exception as error:
+                result.update(ok=False, error=str(error), error_type=type(error).__name__)
+        else:
+            _run_control(scheduler, envelope, result)
         if scheduler.ps.attn_tp_size > 1:
             values: list[dict] = [{} for _ in range(scheduler.ps.attn_tp_size)]
             import torch
@@ -65,6 +142,18 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
             )
             result = next((value for value in values if not value["ok"]), result)
     return GetInternalStateReqOutput(rid=rid, internal_state=result)
+
+
+def _run_audit(scheduler: Any, envelope: dict) -> Any:
+    action = envelope.get("action")
+    if action == "audit":
+        return audit_state(scheduler)
+    if action == "publish_echo":
+        memory = getattr(scheduler, "memory", None)
+        if memory is None:
+            return {"version": None}
+        return {"version": memory.echo_publish(envelope["session"])}
+    raise ValueError(f"Unknown memory audit action {action!r}")
 
 
 def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
@@ -119,17 +208,87 @@ def install_tokenizer_control(manager: Any) -> Any:
         return channel
     channel = ControlChannel(manager)
     manager.memt_control = channel
+    manager.memt_audit_pending = {}
     original = manager._result_dispatcher
 
     def dispatch(message: Any) -> Any:
-        if isinstance(message, GetInternalStateReqOutput) and is_control_rid(
-            message.rid
-        ):
+        rid = getattr(message, "rid", None)
+        if isinstance(message, GetInternalStateReqOutput) and is_audit_rid(rid):
+            future = manager.memt_audit_pending.pop(rid, None)
+            if future is not None and not future.done():
+                future.set_result(message.internal_state)
+            return None
+        if isinstance(message, GetInternalStateReqOutput) and is_control_rid(rid):
+            _echo_publish(manager, rid, message)
             return channel.receive(message)
         return original(message)
 
     manager._result_dispatcher = dispatch
     return channel
+
+
+_AUDIT_TIMEOUT_SECONDS = 60.0
+
+
+async def call_rank(manager: Any, rank: int, action: str, **payload) -> Any:
+    """Run one SGLang-owned action on one scheduler rank and await its reply."""
+    from uuid import uuid4
+
+    from sglang.srt.managers.io_struct import GetInternalStateReq
+
+    rid = AUDIT_PREFIX + json.dumps(
+        {"id": uuid4().hex, "rank": rank, "action": action, **payload},
+        separators=(",", ":"),
+    )
+    future = asyncio.get_running_loop().create_future()
+    manager.memt_audit_pending[rid] = future
+    try:
+        manager.auto_create_handle_loop()
+        manager._dispatch_to_scheduler(GetInternalStateReq(rid=rid))
+        async with asyncio.timeout(_AUDIT_TIMEOUT_SECONDS):
+            state = await future
+    finally:
+        manager.memt_audit_pending.pop(rid, None)
+    if not state.get("ok"):
+        raise RuntimeError(state.get("error") or "memory control failed")
+    return state["result"]
+
+
+def _echo_publish(manager: Any, rid: str, message: Any) -> None:
+    """Invalidate the other ranks' KV after a rank publishes.
+
+    A session's memory lives on one rank, but streaming slots can exist on any
+    rank that served a turn for it. The publish reply is only handed back once
+    every other rank has applied the invalidation, so a client that publishes
+    cannot observe a rank still holding rows built before the publish.
+    """
+    state = getattr(message, "internal_state", None) or {}
+    if not state.get("ok"):
+        return
+    try:
+        envelope = json.loads(rid[len(control_prefix()) :])
+    except ValueError:
+        return
+    if envelope.get("action") != "publish":
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # no loop: nothing can be awaiting this reply
+        return
+    loop.create_task(_echo_all(manager, envelope["session"], envelope["rank"]))
+
+
+async def _echo_all(manager: Any, session: str, published_rank: int) -> None:
+    dp_size = int(getattr(manager.server_args, "dp_size", 1) or 1)
+    for rank in range(dp_size):
+        if rank == published_rank:
+            continue
+        try:
+            await call_rank(manager, rank, "publish_echo", session=session)
+        except Exception as error:
+            logger.warning(
+                "Publish echo to rank %s failed for %s: %s", rank, session, error
+            )
 
 
 def memory_identity(model_config: Any, server_args: Any) -> dict:
@@ -165,7 +324,9 @@ def memory_identity(model_config: Any, server_args: Any) -> dict:
     }
 
 
-def install_http_routes(http_server: Any, model_config: Any, server_args: Any):
+def install_http_routes(
+    http_server: Any, model_config: Any, server_args: Any, tokenizer_manager: Any = None
+):
     """Mount ``/memt/*`` on the running app, before it starts serving.
 
     Idempotent: MemT's own launcher installs the same protocol before handing
@@ -181,4 +342,21 @@ def install_http_routes(http_server: Any, model_config: Any, server_args: Any):
         return None
     identity = memory_identity(model_config, server_args)
     dp_size = int(getattr(server_args, "dp_size", 1) or 1)
+    if tokenizer_manager is not None and app is not None:
+        _install_audit_route(app, tokenizer_manager, dp_size)
     return install_http(http_server, identity, dp_size=dp_size)
+
+
+def _install_audit_route(app: Any, manager: Any, dp_size: int) -> None:
+    """Expose the per-rank resource accounting acceptance tests need.
+
+    Read-only: it reports what the allocators and the session owners already
+    know, and never mutates state.
+    """
+    if any(getattr(route, "path", None) == "/memt/audit" for route in app.routes):
+        return
+
+    async def audit() -> dict:
+        return {"ranks": [await call_rank(manager, rank, "audit") for rank in range(dp_size)]}
+
+    app.add_api_route("/memt/audit", audit, methods=["GET"])

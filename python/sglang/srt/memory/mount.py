@@ -41,6 +41,10 @@ class SessionMemory:
         self.scheduler = scheduler
         self.runtime = runtime
         self.versions: dict[str, int] = {}
+        # Published counter seen by this rank. It is bumped by a local publish
+        # and by the echo every other rank receives, so KV built before the
+        # publish is invalidated everywhere, not only on the publishing rank.
+        self.published: dict[str, int] = {}
         self._closing: set[str] = set()
         self._retiring: set[str] = set()
         # Sessions whose native KV MemT is resetting right now (publish, a
@@ -122,6 +126,7 @@ class SessionMemory:
             self.pending_commit.discard(session_id)
             self.publishing.discard(session_id)
             self.versions.pop(session_id, None)
+            self.published.pop(session_id, None)
             self._stamp_version(session_id, None)
 
     def on_native_closed(self, session_id: str) -> None:
@@ -151,12 +156,28 @@ class SessionMemory:
 
     def note_publish(self, session_id: str) -> Optional[int]:
         """Record a published memory version; invalidates older KV rows."""
-        if session_id not in self.versions:
+        self.pending_commit.discard(session_id)
+        self.published[session_id] = self.published.get(session_id, 0) + 1
+        version = self.published[session_id]
+        self._stamp_version(session_id, version)
+        if session_id in self.versions:
+            self.versions[session_id] = version
+        return version if session_id in self.versions else None
+
+    def echo_publish(self, session_id: str) -> Optional[int]:
+        """Apply a publish that happened on the rank that owns the session.
+
+        Every rank keeps its own streaming slots, so a rank that served KV for
+        this session must invalidate them too. Nothing is published here: the
+        memory state lives on one rank, only the KV invalidation is replicated.
+        """
+        if session_id in self.publishing:
             return None
         self.pending_commit.discard(session_id)
-        self.versions[session_id] += 1
-        self._stamp_version(session_id, self.versions[session_id])
-        return self.versions[session_id]
+        self.published[session_id] = self.published.get(session_id, 0) + 1
+        version = self.published[session_id]
+        self._stamp_version(session_id, version)
+        return version
 
     # -- control window (shared by every entry point) --
 
@@ -302,7 +323,17 @@ class SessionMemory:
 
     def _adopt(self, session_id: str) -> None:
         self.versions.setdefault(session_id, 0)
-        self._stamp_version(session_id, self.versions[session_id])
+        self.published.setdefault(session_id, 0)
+        self._stamp_version(session_id, self.published[session_id])
+
+    def audit(self) -> dict:
+        """Read-only per-session accounting for acceptance tests."""
+        return {
+            "attached": sorted(self.versions),
+            "published": dict(self.published),
+            "pending_commit": sorted(self.pending_commit),
+            "publishing": sorted(self.publishing),
+        }
 
     def _register_retention(self, session_id: str) -> None:
         """Tell MemT that this native session's KV belongs to the session.
