@@ -9,24 +9,41 @@ import pytest
 from conftest import MEMORY_ENCODING, SNAPSHOT_IDENTITY, _launch, audit, status
 
 
-@pytest.fixture(scope="module", params=[1, 2], ids=["gpu1", "tp2"])
-def residency_server(request, tmp_path_factory):
-    if os.environ.get("MEMT_ACCEPTANCE_RESIDENCY") != "1":
-        pytest.skip("set MEMT_ACCEPTANCE_RESIDENCY=1 to run real MemT migration")
+def _residency_launch(tp_size, tmp_path, *, auto_evict):
     if not SNAPSHOT_IDENTITY or not MEMORY_ENCODING:
         pytest.fail(
             "set MEMT_ACCEPTANCE_SNAPSHOT_IDENTITY and MEMT_ACCEPTANCE_MEMORY_ENCODING"
         )
     if int(os.environ.get("MEMT_MAX_HOST_STATE_BYTES", "0")) <= 0:
         pytest.fail("set MEMT_MAX_HOST_STATE_BYTES for the tested model")
-    if os.environ.get("MEMT_AUTO_EVICT", "0") != "0":
-        pytest.fail("run the PR1–PR3 acceptance with MEMT_AUTO_EVICT=0")
     torch = pytest.importorskip("torch")
-    if torch.cuda.device_count() < request.param:
-        pytest.skip(f"requires {request.param} CUDA devices")
-    running = _launch(
-        tmp_path_factory.mktemp(f"memt_residency_tp{request.param}"),
-        extra_flags=("--tp-size", str(request.param)),
+    if torch.cuda.device_count() < tp_size:
+        pytest.skip(f"requires {tp_size} CUDA devices")
+    env = {"MEMT_AUTO_EVICT": "1" if auto_evict else "0"}
+    if auto_evict:
+        env["MEMT_MAX_GPU_PUBLISHED_SLOTS"] = "2"
+    return _launch(tmp_path, extra_flags=("--tp-size", str(tp_size)), env_overrides=env)
+
+
+@pytest.fixture(scope="module", params=[1, 2], ids=["gpu1", "tp2"])
+def residency_server(request, tmp_path_factory):
+    if os.environ.get("MEMT_ACCEPTANCE_RESIDENCY") != "1":
+        pytest.skip("set MEMT_ACCEPTANCE_RESIDENCY=1 to run real MemT migration")
+    running = _residency_launch(
+        request.param, tmp_path_factory.mktemp("memt_residency"), auto_evict=False
+    )
+    try:
+        yield running
+    finally:
+        running.stop()
+
+
+@pytest.fixture(scope="module", params=[1, 2], ids=["gpu1", "tp2"])
+def pr4_server(request, tmp_path_factory):
+    if os.environ.get("MEMT_ACCEPTANCE_PR4") != "1":
+        pytest.skip("set MEMT_ACCEPTANCE_PR4=1 to run real PR4 pressure eviction")
+    running = _residency_launch(
+        request.param, tmp_path_factory.mktemp("memt_pr4"), auto_evict=True
     )
     try:
         yield running
@@ -161,3 +178,49 @@ def test_mixed_hot_cold_trace_releases_resources(residency_server):
     for name in ("kv", "mamba"):
         if name in baseline and name in final:
             assert final[name]["in_use"] == baseline[name]["in_use"]
+
+
+def test_pr4_capacity_pressure_evicts_lru_and_restores_published_state(pr4_server):
+    import torch
+
+    from sglang.srt.memory.client import NativeClient
+
+    client = NativeClient(pr4_server.base_url)
+    before = audit(pr4_server)["memt_slots"]
+    with ExitStack() as cleanup:
+        sessions = []
+        for _ in range(3):
+            session = client.create_session()
+            cleanup.callback(client.close, session)
+            sessions.append(session)
+        a, b, c = sessions
+
+        client.commit(a, [41, 79, 132, 101])
+        client.commit(b, [41, 79, 132, 102])
+        expected_version = status(client, b)["published_version"]
+        expected_state = _snapshot(pr4_server, client, b)
+        tokens = [72, 105, 85]
+        expected_output = _query(client, b, tokens)
+        _query(client, a, tokens)
+
+        client.commit(c, [41, 79, 132, 103])
+        assert status(client, b)["residency"] == "dram_resident"
+        assert status(client, b)["published_version"] == expected_version
+        assert set(audit(pr4_server)["memt_slots"]["published"]) == {a, c}
+
+        assert _query(client, b, tokens) == expected_output
+        assert status(client, b)["published_version"] == expected_version
+        restored = _snapshot(pr4_server, client, b)
+        assert expected_state.keys() == restored.keys()
+        for layer, tensor in expected_state.items():
+            assert torch.equal(tensor, restored[layer]), layer
+        slots = audit(pr4_server)["memt_slots"]
+        assert set(slots["published"]) == {b, c}
+        assert (
+            slots["auto_eviction"]["evicted"] - before["auto_eviction"]["evicted"] == 2
+        )
+
+    final = audit(pr4_server)
+    _assert_quiescent(final)
+    for name in ("gpu_used", "host_used"):
+        assert final["memt_slots"][name] == before[name]

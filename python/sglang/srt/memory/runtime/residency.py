@@ -331,7 +331,12 @@ class ResidencyManager:
                 scheduler, session, action, migration_id, expected, instance=instance
             )
 
-        if self.eviction.pending(session, migration_id):
+        # A recovering Restore cannot branch on a rank-local eviction journal.
+        # All ranks must enter the same collectives even if one lost its receipt.
+        pending = self._vote(
+            scheduler, lambda: self.eviction.pending(session, migration_id)
+        )
+        if any(pending):
             self.make_gpu_room(scheduler, session, migration_id, instance=instance)
         try:
             return self._migrate(

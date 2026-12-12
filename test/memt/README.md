@@ -5,7 +5,7 @@ are useful regressions. They do not validate real CUDA transfers or Gloo.
 
 | Check | Command and environment |
 | --- | --- |
-| Real two-process Gloo and fault injection | `MEMT_TEST_GLOO=1 GLOO_SOCKET_IFNAME=lo pytest -q test/registered/unit/memory/test_residency_coordination.py -k transfer_failure_and_commit_replay` on Linux with CPU Gloo and local TCP sockets |
+| Real two-process Gloo and fault injection | `MEMT_TEST_GLOO=1 GLOO_SOCKET_IFNAME=lo pytest -q test/registered/unit/memory/test_residency_coordination.py -k two_rank_gloo_acceptance` on Linux with CPU Gloo and local TCP sockets |
 | Linux CUDA, one GPU and TP=2 | `MEMT_ACCEPTANCE_RESIDENCY=1 MEMT_AUTO_EVICT=0 pytest -q test/memt/test_memt_residency.py -k preserves_forward` with the model and budget settings below |
 | Mixed hot/cold trace | Add `MEMT_ACCEPTANCE_MIXED_TRACE=1` and run `pytest -q test/memt/test_memt_residency.py -k mixed_hot_cold`. Configure at least five logical and five Published GPU slots per rank. |
 
@@ -31,3 +31,26 @@ Source Release failure.
 | Clone from a cold session | Explicitly Restore the source, then Clone |
 | Evict a Candidate | Rejected while a transaction is open |
 | Evict Published state | Supported for an idle session |
+
+
+## PR4 pressure acceptance
+
+The tokenizer first tries the normal allocation. On Published GPU slot
+pressure, the owner's Worker ranks agree on an idle LRU victim. The policy
+hands the victim to the existing PR3 migration protocol, then retries the
+original allocation. A replay with inconsistent TP receipts stops before a
+second eviction. The audit reports victim selections, completed evictions,
+terminal failures, missing common candidates, and replay disagreements
+under `memt_slots.auto_eviction`.
+
+On the same CUDA setup, run:
+
+```sh
+MEMT_ACCEPTANCE_PR4=1 pytest -q test/memt/test_memt_residency.py -k pr4_capacity_pressure
+```
+
+Use a model with at least three logical sessions per rank and a Host budget
+large enough for two complete Published states per worker. The fixture
+enables automatic eviction and limits GPU residency to two Published slots.
+It verifies the selected LRU victim, automatic recovery on Query, Published
+version and tensor equality, greedy output equality, and final resource counts.

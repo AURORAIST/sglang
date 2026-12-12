@@ -22,7 +22,9 @@ from dataclasses import dataclass
 
 import pytest
 
-pytest.importorskip("sglang.srt.models.memt", reason="In-tree memory models are required")
+pytest.importorskip(
+    "sglang.srt.models.memt", reason="In-tree memory models are required"
+)
 pytest.importorskip("sglang", reason="SGLang must be importable (Linux + GPU)")
 
 MODEL_PATH = os.environ.get("MEMT_ACCEPTANCE_MODEL")
@@ -97,11 +99,12 @@ class Server:
             self.process.wait(timeout=60)
 
 
-def _launch(tmp_path, *, extra_flags=(), timeout=1800.0) -> Server:
+def _launch(tmp_path, *, extra_flags=(), env_overrides=None, timeout=1800.0) -> Server:
     if not MODEL_PATH:
         pytest.skip("set MEMT_ACCEPTANCE_MODEL to a MemT model directory")
     port = _free_port()
     env = os.environ.copy()
+    env.update(env_overrides or {})
     env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "sglang.srt.models.memt"
     env["MEMT_STATE_DIRECTORY"] = str(tmp_path / "state")
     env["MEMT_AUDIT_TOKEN"] = AUDIT_TOKEN
@@ -192,9 +195,7 @@ def status(client, session_id: str) -> dict:
 
 def audit_ranks(server: Server) -> list[dict]:
     """Per-rank allocator and session accounting (read-only endpoint)."""
-    payload = _get(
-        server.base_url, "/memt/audit", {"x-memt-audit-token": AUDIT_TOKEN}
-    )
+    payload = _get(server.base_url, "/memt/audit", {"x-memt-audit-token": AUDIT_TOKEN})
     return payload["ranks"]
 
 

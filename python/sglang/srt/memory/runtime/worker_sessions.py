@@ -259,7 +259,9 @@ class WorkerSessions:
     def audit_slots(self):
         pool = self.pool
         host = self.residency.host if self.residency is not None else None
+        eviction = self.residency.eviction if self.residency is not None else None
         return {
+            "auto_eviction": eviction.audit() if eviction is not None else None,
             "gpu_used": pool.max_published + pool.max_commits - pool.free_slots,
             "host_used": host.used_slots() if host is not None else 0,
             "active_leases": len(self.requests),

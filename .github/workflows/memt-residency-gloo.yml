@@ -31,4 +31,4 @@ jobs:
           python -m pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
       - run: |
           python -c "import torch; assert torch.distributed.is_available() and torch.distributed.is_gloo_available()"
-          python -m pytest -q test/registered/unit/memory/test_residency_coordination.py -k transfer_failure_and_commit_replay
+          python -m pytest -q test/registered/unit/memory/test_residency_coordination.py -k two_rank_gloo_acceptance

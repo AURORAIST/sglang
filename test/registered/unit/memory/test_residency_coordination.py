@@ -147,7 +147,7 @@ def test_gpu_ready_follows_current_placement_without_initial_probe(monkeypatch):
     asyncio.run(scenario())
 
 
-def _gloo_migration(rank, rendezvous):
+def _run_gloo(rank, rendezvous, scenario):
     import torch
 
     torch.distributed.init_process_group(
@@ -158,7 +158,7 @@ def _gloo_migration(rank, rendezvous):
         timeout=timedelta(seconds=15),
     )
     try:
-        _tp_migration(rank, torch.distributed.group.WORLD)
+        scenario(rank, torch.distributed.group.WORLD)
     finally:
         torch.distributed.destroy_process_group()
 
@@ -295,59 +295,88 @@ def test_two_rank_protocol_with_in_process_transport(monkeypatch):
     _simulate_two_ranks(monkeypatch, _tp_migration)
 
 
-def test_two_rank_auto_eviction_requires_a_common_victim(monkeypatch):
+def _tp_auto_eviction(rank, group):
     from sglang.srt.memory.protocol import CapacityError
+    from sglang.srt.memory.runtime.residency import MigrationPending, ResidencyManager
+    from sglang.srt.memory.runtime.state import StatePool
+    from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
 
+    pool = StatePool(
+        {0: (3,)},
+        max_sessions_per_rank=3,
+        max_inflight_commits_per_rank=1,
+        max_gpu_published_slots=2,
+        device="cpu",
+    )
+    sessions = WorkerSessions(pool)
+    residency = ResidencyManager(sessions, 24)
+    sessions.residency = residency
+    scheduler = SimpleNamespace(
+        ps=SimpleNamespace(attn_tp_size=2), attn_tp_cpu_group=group
+    )
+    for session in ("a", "b", "requester"):
+        sessions.create(session, instance=session)
+    pool.ensure("a")
+    pool.ensure("b")
+    blocked = ("a", "b")[rank]
+    rid = f"memt|{blocked}|query|busy"
+    sessions.prepare(rid)
+    with pytest.raises(CapacityError, match="No idle"):
+        residency.make_gpu_room(scheduler, "requester", "first", instance="requester")
+    assert set(pool.sessions) == {"a", "b"}
+    assert residency.host.used_slots() == 0
+    if rank == 1:
+        sessions.finalize_release(sessions.fence(blocked, rid))
+    assert residency.make_gpu_room(
+        scheduler, "requester", "second", instance="requester"
+    ) == {"evicted": "b"}
+    assert set(pool.sessions) == {"a"}
+    assert residency.host.used_slots() == 1
+
+    assert residency.make_gpu_room(
+        scheduler, "requester", "second", instance="requester"
+    ) == {"evicted": "b"}
+    assert residency.eviction.audit()["evicted"] == 1
+    assert residency.eviction.audit()["no_common_victim"] == 1
+
+    if rank == 1:
+        del residency.eviction.attempts["requester"]["second"]
+    with pytest.raises(MigrationPending, match="disagree.*receipt"):
+        residency.make_gpu_room(scheduler, "requester", "second", instance="requester")
+    assert residency.eviction.audit()["replay_disagreement"] == 1
+    assert set(pool.sessions) == {"a"}
+    assert residency.host.used_slots() == 1
+
+    # A rank with a pending receipt and a rank with no receipt must both
+    # enter the same eviction collective before resuming this Restore.
+    if rank == 0:
+        residency.eviction.attempts["requester"]["second"].finished = False
+    with pytest.raises(MigrationPending, match="disagree.*receipt"):
+        residency.migrate(
+            scheduler, "requester", "restore", "second", instance="requester"
+        )
+    assert residency.eviction.audit()["replay_disagreement"] == 2
+    assert set(pool.sessions) == {"a"}
+    assert residency.host.used_slots() == 1
+
+
+def test_two_rank_auto_eviction_requires_a_common_victim(monkeypatch):
     monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "24")
     monkeypatch.setenv("MEMT_AUTO_EVICT", "1")
-
-    def scenario(rank, group):
-        from sglang.srt.memory.runtime.residency import ResidencyManager
-        from sglang.srt.memory.runtime.state import StatePool
-        from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
-
-        pool = StatePool(
-            {0: (3,)},
-            max_sessions_per_rank=3,
-            max_inflight_commits_per_rank=1,
-            max_gpu_published_slots=2,
-            device="cpu",
-        )
-        sessions = WorkerSessions(pool)
-        residency = ResidencyManager(sessions, 24)
-        sessions.residency = residency
-        scheduler = SimpleNamespace(
-            ps=SimpleNamespace(attn_tp_size=2), attn_tp_cpu_group=group
-        )
-        for session in ("a", "b", "requester"):
-            sessions.create(session, instance=session)
-        pool.ensure("a")
-        pool.ensure("b")
-        blocked = ("a", "b")[rank]
-        rid = f"memt|{blocked}|query|busy"
-        sessions.prepare(rid)
-        with pytest.raises(CapacityError, match="No idle"):
-            residency.make_gpu_room(
-                scheduler, "requester", "first", instance="requester"
-            )
-        assert set(pool.sessions) == {"a", "b"}
-        assert residency.host.used_slots() == 0
-        if rank == 1:
-            sessions.finalize_release(sessions.fence(blocked, rid))
-        assert residency.make_gpu_room(
-            scheduler, "requester", "second", instance="requester"
-        ) == {"evicted": "b"}
-        assert set(pool.sessions) == {"a"}
-        assert residency.host.used_slots() == 1
-
-    _simulate_two_ranks(monkeypatch, scenario)
+    _simulate_two_ranks(monkeypatch, _tp_auto_eviction)
 
 
 @pytest.mark.skipif(
     sys.platform != "linux" or os.environ.get("MEMT_TEST_GLOO") != "1",
     reason="opt-in integration test requires local TCP sockets and Linux fork",
 )
-def test_two_rank_transfer_failure_and_commit_replay(tmp_path):
+@pytest.mark.parametrize(
+    "case", [_tp_migration, _tp_auto_eviction], ids=["migration", "pr4_lru"]
+)
+def test_two_rank_gloo_acceptance(tmp_path, monkeypatch, case):
+    if case is _tp_auto_eviction:
+        monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "24")
+        monkeypatch.setenv("MEMT_AUTO_EVICT", "1")
     torch = pytest.importorskip("torch")
     if (
         not torch.distributed.is_available()
@@ -355,8 +384,8 @@ def test_two_rank_transfer_failure_and_commit_replay(tmp_path):
     ):
         pytest.skip("requires the CPU Gloo process group")
     torch.multiprocessing.start_processes(
-        _gloo_migration,
-        args=(f"file://{tmp_path / 'rendezvous'}",),
+        _run_gloo,
+        args=(f"file://{tmp_path / 'rendezvous'}", case),
         nprocs=2,
         start_method="fork",
     )
