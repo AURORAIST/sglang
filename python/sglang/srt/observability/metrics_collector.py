@@ -1098,6 +1098,72 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             collector=collector,
         )
 
+    def enable_memt_metrics(self) -> None:
+        """Create low-cardinality MemT gauges after SessionMemory is mounted."""
+        if getattr(self, "_memt_gauges", None) is not None:
+            return
+        from prometheus_client import Gauge as _PromGauge
+
+        Gauge = self._gauge_cls or _PromGauge
+        specifications = {
+            "gpu_pool_tensor_bytes": "Preallocated GPU tensor storage bytes.",
+            "gpu_slots_allocated": "Allocated GPU state slots.",
+            "gpu_slots_free": "Free GPU state slots.",
+            "gpu_published_slots_allocated": "Allocated GPU Published slots.",
+            "gpu_candidate_slots_allocated": "Allocated GPU Candidate slots.",
+            "host_allocated_bytes": "Allocated host state tensor bytes.",
+            "host_budget_bytes": "Configured host state memory budget bytes.",
+            "host_slots_allocated": "Allocated host state slots.",
+            "host_slots_borrowed": "Host state slots currently borrowed.",
+            "host_pinned_bytes": "Allocated pinned host state tensor bytes.",
+            "gpu_resident_sessions": "Sessions stably resident on GPU.",
+            "dram_resident_sessions": "Sessions stably resident in DRAM.",
+            "migrating_sessions": "Sessions with a migration in progress.",
+            "unallocated_sessions": "Logical sessions without a published state tier.",
+            "failed_pending_cleanup": "Migrations awaiting failed-resource cleanup.",
+            "gpu_targets_pending_cleanup": "GPU migration targets awaiting cleanup.",
+            "host_targets_pending_cleanup": "Host migration targets awaiting cleanup.",
+        }
+        self._memt_gauges = {
+            key: Gauge(
+                name=f"sglang:memt_{key}",
+                documentation=documentation,
+                labelnames=self.labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+            for key, documentation in specifications.items()
+        }
+
+    def log_memt_metrics(self, snapshot: dict) -> None:
+        """Map a worker snapshot to Prometheus gauges; never expose session IDs."""
+        gauges = getattr(self, "_memt_gauges", None)
+        if gauges is None:
+            return
+        gpu = snapshot.get("gpu") or {}
+        host = snapshot.get("host") or {}
+        residency = snapshot.get("residency") or {}
+        values = {
+            "gpu_pool_tensor_bytes": gpu.get("tensor_storage_bytes", 0),
+            "gpu_slots_allocated": gpu.get("allocated_slots", 0),
+            "gpu_slots_free": gpu.get("free_slots", 0),
+            "gpu_published_slots_allocated": gpu.get("published_allocated_slots", 0),
+            "gpu_candidate_slots_allocated": gpu.get("candidate_allocated_slots", 0),
+            "host_allocated_bytes": host.get("allocated_tensor_bytes", 0),
+            "host_budget_bytes": host.get("budget_bytes", 0),
+            "host_slots_allocated": host.get("allocated_slots", 0),
+            "host_slots_borrowed": host.get("borrowed_slots", 0),
+            "host_pinned_bytes": host.get("pinned_tensor_bytes", 0),
+            "gpu_resident_sessions": residency.get("gpu_resident_sessions", 0),
+            "dram_resident_sessions": residency.get("dram_resident_sessions", 0),
+            "migrating_sessions": residency.get("active_migrations", 0),
+            "unallocated_sessions": residency.get("unallocated_sessions", 0),
+            "failed_pending_cleanup": residency.get("failed_pending_cleanup", 0),
+            "gpu_targets_pending_cleanup": residency.get("gpu_targets_pending_cleanup", 0),
+            "host_targets_pending_cleanup": residency.get("host_targets_pending_cleanup", 0),
+        }
+        for key, value in values.items():
+            gauges[key].labels(**self.labels).set(value)
+
     def _log_gauge(self, gauge: Gauge, data: Union[int, float]) -> None:
         # Convenience function for logging a scalar to gauge.
         gauge.labels(**self.labels).set(data)

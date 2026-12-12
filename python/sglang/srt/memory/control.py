@@ -66,6 +66,7 @@ def audit_state(scheduler: Any) -> dict:
     worker = getattr(getattr(memory, "runtime", None), "worker_sessions", None)
     if worker is not None:
         state["memt_slots"] = worker.audit_slots()
+        state["memt_resources"] = worker.resource_snapshot()
 
     kv_allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
     if kv_allocator is not None:
@@ -235,21 +236,19 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                         "error": "MemT TP request retirement is incomplete",
                         "error_type": "MigrationPending",
                     }
-        if (
-            audit_slots
-            and result["ok"]
-            and all("memt_slots" in value["result"] for value in values)
-        ):
-            result = {
-                **result,
-                "result": {
-                    **result["result"],
-                    "tp_memt_slots": [
-                        {"tp_rank": tp_rank, **value["result"]["memt_slots"]}
-                        for tp_rank, value in enumerate(values)
-                    ],
-                },
-            }
+        if audit_slots and result["ok"]:
+            gathered_result = dict(result["result"])
+            if all("memt_slots" in value["result"] for value in values):
+                gathered_result["tp_memt_slots"] = [
+                    {"tp_rank": tp_rank, **value["result"]["memt_slots"]}
+                    for tp_rank, value in enumerate(values)
+                ]
+            if all("memt_resources" in value["result"] for value in values):
+                gathered_result["tp_memt_resources"] = [
+                    {"tp_rank": tp_rank, **value["result"]["memt_resources"]}
+                    for tp_rank, value in enumerate(values)
+                ]
+            result = {**result, "result": gathered_result}
     return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
 

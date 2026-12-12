@@ -292,6 +292,33 @@ class WorkerSessions:
         }
         del self.transactions[session]
 
+    def resource_snapshot(self) -> dict:
+        """Aggregate worker-local resource metadata without exposing IDs."""
+        logical_sessions = set(self.memory_read)
+        residency = self.residency
+        return {
+            "logical_sessions": len(logical_sessions),
+            "session_capacity": self.pool.max_sessions,
+            "active_requests": len(self.requests),
+            "retiring_requests": len(self.retiring),
+            "active_transactions": len(self.transactions),
+            "deferred_published_slots": sum(
+                len(handles) for handles in self.deferred_slots.values()
+            ),
+            "gpu": self.pool.snapshot(),
+            "host": residency.host.snapshot() if residency is not None else None,
+            "residency": (
+                residency.snapshot(logical_sessions)
+                if residency is not None
+                else None
+            ),
+            "eviction": (
+                residency.eviction.audit()
+                if residency is not None and residency.eviction is not None
+                else None
+            ),
+        }
+
     def audit_slots(self):
         pool = self.pool
         host = self.residency.host if self.residency is not None else None

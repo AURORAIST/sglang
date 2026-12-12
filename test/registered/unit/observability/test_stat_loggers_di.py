@@ -140,5 +140,77 @@ class TestDefaultBackend(unittest.TestCase):
         )
 
 
+
+
+class TestMemTResourceMetrics(unittest.TestCase):
+    def test_memt_gauges_are_created_on_demand_and_have_no_session_labels(self):
+        class FakeGauge:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.value = None
+                self.label_values = None
+
+            def labels(self, **labels):
+                self.label_values = labels
+                return self
+
+            def set(self, value):
+                self.value = value
+
+        collector = object.__new__(SchedulerMetricsCollector)
+        collector.labels = {"model_name": "memt-test", "tp_rank": 0}
+        collector._gauge_cls = FakeGauge
+        collector.enable_memt_metrics()
+
+        snapshot = {
+            "gpu": {
+                "tensor_storage_bytes": 4096,
+                "allocated_slots": 3,
+                "free_slots": 2,
+                "published_allocated_slots": 2,
+                "candidate_allocated_slots": 1,
+            },
+            "host": {
+                "allocated_tensor_bytes": 2048,
+                "budget_bytes": 8192,
+                "allocated_slots": 1,
+                "borrowed_slots": 1,
+                "pinned_tensor_bytes": 2048,
+            },
+            "residency": {
+                "gpu_resident_sessions": 2,
+                "dram_resident_sessions": 1,
+                "active_migrations": 1,
+                "unallocated_sessions": 0,
+                "failed_pending_cleanup": 1,
+                "gpu_targets_pending_cleanup": 1,
+                "host_targets_pending_cleanup": 0,
+            },
+        }
+        collector.log_memt_metrics(snapshot)
+
+        self.assertEqual(len(collector._memt_gauges), 17)
+        self.assertEqual(
+            collector._memt_gauges["gpu_pool_tensor_bytes"].value, 4096
+        )
+        self.assertEqual(
+            collector._memt_gauges["host_borrowed_slots"].value, 1
+        )
+        self.assertEqual(
+            collector._memt_gauges["gpu_targets_pending_cleanup"].value, 1
+        )
+        for gauge in collector._memt_gauges.values():
+            self.assertEqual(
+                set(gauge.kwargs["labelnames"]), set(collector.labels)
+            )
+            self.assertNotIn("session_id", gauge.kwargs["labelnames"])
+            self.assertNotIn("tenant_id", gauge.kwargs["labelnames"])
+
+    def test_memt_metrics_are_noop_until_explicitly_enabled(self):
+        collector = object.__new__(SchedulerMetricsCollector)
+        collector.log_memt_metrics({"gpu": {}, "host": {}, "residency": {}})
+        self.assertFalse(hasattr(collector, "_memt_gauges"))
+
+
 if __name__ == "__main__":
     unittest.main()

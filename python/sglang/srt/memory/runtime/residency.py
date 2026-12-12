@@ -48,6 +48,80 @@ class ResidencyManager:
             EvictionCoordinator(self, LRUPolicy()) if auto_eviction_enabled() else None
         )
 
+    def snapshot(self, logical_sessions) -> dict:
+        """Return physical mappings, stable residency, and migration phases.
+
+        GPU/DRAM mappings may overlap with an in-flight migration. The stable
+        resident counts exclude those sessions; the mapping counts do not.
+        """
+        logical = set(logical_sessions)
+        gpu_mapped = set(self.gpu.sessions)
+        dram_mapped = set(self.cold)
+        active_sessions = set(self.active)
+        pending_close = set(self.pending_close)
+
+        phase_counts = {}
+        for operation in self.active.values():
+            phase_counts[operation.phase] = (
+                phase_counts.get(operation.phase, 0) + 1
+            )
+
+        failed = [
+            operation
+            for operation in self.active.values()
+            if operation.phase == "failed_pending_cleanup"
+        ]
+        return {
+            "logical_sessions": len(logical),
+            "gpu_published_mappings": len(gpu_mapped),
+            "dram_published_mappings": len(dram_mapped),
+            "gpu_resident_sessions": len(
+                gpu_mapped - active_sessions - pending_close - dram_mapped
+            ),
+            "dram_resident_sessions": len(
+                dram_mapped - active_sessions - pending_close - gpu_mapped
+            ),
+            "unallocated_sessions": len(
+                logical - gpu_mapped - dram_mapped - active_sessions
+            ),
+            "active_migrations": len(self.active),
+            "evicting_sessions": sum(
+                operation.action == "evict" for operation in self.active.values()
+            ),
+            "restoring_sessions": sum(
+                operation.action != "evict" for operation in self.active.values()
+            ),
+            "failed_pending_cleanup": len(failed),
+            "pending_close_sessions": len(pending_close),
+            "gpu_targets_inflight": sum(
+                operation.action != "evict"
+                and operation.phase in {"prepared", "copied"}
+                for operation in self.active.values()
+            ),
+            "host_targets_inflight": sum(
+                operation.action == "evict"
+                and operation.phase in {"prepared", "copied"}
+                for operation in self.active.values()
+            ),
+            "gpu_targets_pending_cleanup": sum(
+                operation.action != "evict" and operation.target is not None
+                for operation in failed
+            ),
+            "host_targets_pending_cleanup": sum(
+                operation.action == "evict" and operation.target is not None
+                for operation in failed
+            ),
+            "gpu_sources_release_pending": sum(
+                operation.action == "evict" and operation.phase == "committed"
+                for operation in self.active.values()
+            ),
+            "host_sources_release_pending": sum(
+                operation.action != "evict" and operation.phase == "committed"
+                for operation in self.active.values()
+            ),
+            "migration_phase_counts": phase_counts,
+        }
+
     def state(self, session):
         operation = self.active.get(session)
         if operation is not None:

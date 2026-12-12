@@ -77,3 +77,31 @@ def test_both_prefixes_route_to_the_memory_dispatcher():
     assert routes_memory_control(AUDIT_PREFIX + "{}")
     assert not routes_memory_control("ordinary-request")
     assert not routes_memory_control(None)
+
+
+
+def test_audit_state_preserves_legacy_fields_and_adds_resource_snapshot():
+    from sglang.srt.memory.control import audit_state
+
+    worker = SimpleNamespace(
+        audit_slots=lambda: {"gpu_used": 1, "host_used": 0},
+        resource_snapshot=lambda: {
+            "logical_sessions": 1,
+            "gpu": {"allocated_slots": 1},
+            "host": None,
+            "residency": None,
+        },
+    )
+    scheduler = SimpleNamespace(
+        ps=SimpleNamespace(dp_rank=0),
+        memory=SimpleNamespace(
+            audit=lambda: {"attached": ["opaque"]},
+            runtime=SimpleNamespace(worker_sessions=worker),
+        ),
+    )
+
+    state = audit_state(scheduler)
+
+    assert state["memt_slots"] == {"gpu_used": 1, "host_used": 0}
+    assert state["memt_resources"]["logical_sessions"] == 1
+    assert state["memt_resources"]["gpu"]["allocated_slots"] == 1
