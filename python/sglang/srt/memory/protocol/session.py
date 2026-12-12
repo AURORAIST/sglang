@@ -11,6 +11,14 @@ class CapacityError(SessionError):
     """The configured session or commit capacity is exhausted."""
 
 
+class PublishedCapacityError(CapacityError):
+    """The owner cannot allocate a Published GPU slot."""
+
+
+class RestoreRequired(SessionError):
+    """Published state is on the host and must be restored before access."""
+
+
 class UnknownSessionError(SessionError):
     """The addressed session does not exist.
 

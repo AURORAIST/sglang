@@ -5,7 +5,15 @@ from dataclasses import dataclass
 
 import torch
 
-from sglang.srt.memory.protocol import CapacityError, SessionError, UnknownSessionError
+from sglang.srt.memory.protocol import (
+    CapacityError,
+    PublishedCapacityError,
+    RestoreRequired,
+    SessionError,
+    UnknownSessionError,
+)
+from sglang.srt.memory.runtime.config import auto_eviction_enabled
+from sglang.srt.memory.runtime.eviction import EvictionPolicy
 from sglang.srt.memory.runtime.host_state import HostStatePool
 from sglang.srt.memory.runtime.transfer import TransferError, TransferManager
 
@@ -35,6 +43,7 @@ class ResidencyManager:
         self.active = {}
         self.results = {}
         self.pending_close = set()
+        self.eviction = EvictionPolicy(self) if auto_eviction_enabled() else None
 
     def state(self, session):
         operation = self.active.get(session)
@@ -63,7 +72,47 @@ class ResidencyManager:
         if session in self.pending_close:
             raise MigrationPending("MemT session is closing")
         if session in self.cold:
-            raise SessionError("restore_required")
+            raise RestoreRequired("restore_required")
+
+    @staticmethod
+    def lifecycle_busy(session, memory):
+        return memory is not None and any(
+            session in getattr(memory, name)
+            for name in (
+                "pending_commit",
+                "publishing",
+                "invalidation_pending",
+                "_closing",
+            )
+        )
+
+    def can_evict(self, session, memory, leased):
+        return (
+            self.sessions.contains(session)
+            and self.gpu.published(session) is not None
+            and session not in self.active
+            and session not in self.pending_close
+            and session not in self.sessions.transactions
+            and session not in self.sessions.deferred_slots
+            and session not in leased
+            and not self.lifecycle_busy(session, memory)
+        )
+
+    def touch(self, session):
+        if self.eviction is not None:
+            self.eviction.touch(session)
+
+    @staticmethod
+    def _check_topology(scheduler):
+        ps = getattr(scheduler, "ps", None)
+        if getattr(ps, "pp_size", 1) != 1 or getattr(ps, "attn_cp_size", 1) != 1:
+            raise ValueError("MemT residency requires PP=1 and attention CP=1")
+
+    def make_gpu_room(self, scheduler, session, request_id, *, instance=None):
+        self._check_topology(scheduler)
+        if self.eviction is None:
+            raise PublishedCapacityError("Automatic MemT eviction is disabled")
+        return self.eviction.make_room(scheduler, session, request_id, instance)
 
     def close(self, session):
         self.require_available(session)
@@ -73,6 +122,8 @@ class ResidencyManager:
             del self.cold[session]
         self.results.pop(session, None)
         self.pending_close.discard(session)
+        if self.eviction is not None:
+            self.eviction.forget(session)
 
     def _result(self, session, version, migration_id):
         return {
@@ -119,15 +170,7 @@ class ResidencyManager:
             raise MigrationPending("MemT session is closing")
         if expected is not None and expected != version:
             raise SessionError("Published MemT version changed")
-        if memory is not None and any(
-            session in getattr(memory, name)
-            for name in (
-                "pending_commit",
-                "publishing",
-                "invalidation_pending",
-                "_closing",
-            )
-        ):
+        if self.lifecycle_busy(session, memory):
             raise SessionError("MemT session has unfinished lifecycle work")
         gpu = self.gpu.published(session)
         host = self.cold.get(session)
@@ -270,6 +313,7 @@ class ResidencyManager:
                     if pending
                     else {
                         "CapacityError": CapacityError,
+                        "PublishedCapacityError": PublishedCapacityError,
                         "UnknownSessionError": UnknownSessionError,
                         "MigrationPending": MigrationPending,
                         "ValueError": ValueError,
@@ -281,9 +325,41 @@ class ResidencyManager:
     def migrate(
         self, scheduler, session, action, migration_id, expected=None, *, instance=None
     ):
-        ps = getattr(scheduler, "ps", None)
-        if getattr(ps, "pp_size", 1) != 1 or getattr(ps, "attn_cp_size", 1) != 1:
-            raise ValueError("MemT residency requires PP=1 and attention CP=1")
+        self._check_topology(scheduler)
+        if action == "evict" or self.eviction is None:
+            return self._migrate(
+                scheduler, session, action, migration_id, expected, instance=instance
+            )
+
+        if self.eviction.pending(session, migration_id):
+            self.make_gpu_room(scheduler, session, migration_id, instance=instance)
+        try:
+            return self._migrate(
+                scheduler,
+                session,
+                action,
+                migration_id,
+                expected,
+                instance=instance,
+                retry_capacity=True,
+            )
+        except PublishedCapacityError:
+            self.make_gpu_room(scheduler, session, migration_id, instance=instance)
+            return self._migrate(
+                scheduler, session, action, migration_id, expected, instance=instance
+            )
+
+    def _migrate(
+        self,
+        scheduler,
+        session,
+        action,
+        migration_id,
+        expected=None,
+        *,
+        instance=None,
+        retry_capacity=False,
+    ):
         try:
             votes = self._vote(
                 scheduler,
@@ -328,7 +404,8 @@ class ResidencyManager:
                 pending=True,
             )
             if (
-                self.sessions.contains(session)
+                not (retry_capacity and isinstance(error, PublishedCapacityError))
+                and self.sessions.contains(session)
                 and (instance is None or self.sessions.instances[session] == instance)
                 and migration_id not in self.results.get(session, {})
             ):
@@ -337,6 +414,8 @@ class ResidencyManager:
         self._vote(scheduler, lambda: self._commit(session, operation), pending=True)
         self._vote(scheduler, lambda: self._release_source(operation), pending=True)
         del self.active[session]
+        if action != "evict":
+            self.touch(session)
         result = self._result(session, version, migration_id)
         self._remember(session, migration_id, action, expected, version, result)
         return result

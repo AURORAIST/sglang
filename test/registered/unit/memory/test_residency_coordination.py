@@ -155,7 +155,7 @@ def _tp_migration(rank, group):
     assert residency.host.used_slots() == 0
 
 
-def test_two_rank_protocol_with_in_process_transport(monkeypatch):
+def _simulate_two_ranks(monkeypatch, scenario):
     torch = pytest.importorskip("torch")
     rank = local()
     barrier = Barrier(2, timeout=5)
@@ -169,13 +169,65 @@ def test_two_rank_protocol_with_in_process_transport(monkeypatch):
 
     def run(index):
         rank.value = index
-        _tp_migration(index, None)
+        scenario(index, None)
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = [executor.submit(run, index) for index in (0, 1)]
         for future in futures:
             future.result(timeout=15)
+
+
+def test_two_rank_protocol_with_in_process_transport(monkeypatch):
+    _simulate_two_ranks(monkeypatch, _tp_migration)
+
+
+def test_two_rank_auto_eviction_requires_a_common_victim(monkeypatch):
+    from sglang.srt.memory.protocol import CapacityError
+
+    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "24")
+    monkeypatch.setenv("MEMT_AUTO_EVICT", "1")
+
+    def scenario(rank, group):
+        from sglang.srt.memory.runtime.residency import ResidencyManager
+        from sglang.srt.memory.runtime.state import StatePool
+        from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
+
+        pool = StatePool(
+            {0: (3,)},
+            max_sessions_per_rank=3,
+            max_inflight_commits_per_rank=1,
+            max_gpu_published_slots=2,
+            device="cpu",
+        )
+        sessions = WorkerSessions(pool)
+        residency = ResidencyManager(sessions, 24)
+        sessions.residency = residency
+        scheduler = SimpleNamespace(
+            ps=SimpleNamespace(attn_tp_size=2), attn_tp_cpu_group=group
+        )
+        for session in ("a", "b", "requester"):
+            sessions.create(session, instance=session)
+        pool.ensure("a")
+        pool.ensure("b")
+        blocked = ("a", "b")[rank]
+        rid = f"memt|{blocked}|query|busy"
+        sessions.prepare(rid)
+        with pytest.raises(CapacityError, match="No idle"):
+            residency.make_gpu_room(
+                scheduler, "requester", "first", instance="requester"
+            )
+        assert set(pool.sessions) == {"a", "b"}
+        assert residency.host.used_slots() == 0
+        if rank == 1:
+            sessions.finalize_release(sessions.fence(blocked, rid))
+        assert residency.make_gpu_room(
+            scheduler, "requester", "second", instance="requester"
+        ) == {"evicted": "b"}
+        assert set(pool.sessions) == {"a"}
+        assert residency.host.used_slots() == 1
+
+    _simulate_two_ranks(monkeypatch, scenario)
 
 
 @pytest.mark.skipif(

@@ -16,7 +16,9 @@ from .requests import (
 )
 from .session import (
     CapacityError,
+    PublishedCapacityError,
     ReceiptStatus,
+    RestoreRequired,
     SessionError,
     TransactionStatus,
     UnknownSessionError,
@@ -34,6 +36,8 @@ __all__ = [
     "validate_payload",
     "validate_session_id",
     "CapacityError",
+    "PublishedCapacityError",
+    "RestoreRequired",
     "ReceiptStatus",
     "SessionError",
     "UnknownSessionError",

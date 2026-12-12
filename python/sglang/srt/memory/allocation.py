@@ -71,6 +71,7 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
 
     from sglang.srt.memory.runtime.config import (
         RuntimeConfig,
+        auto_eviction_enabled,
         gpu_published_slots,
         host_capacity_bytes,
     )
@@ -97,6 +98,7 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         commit_chunk_policy(),
         gpu_slots,
         host_bytes,
+        auto_eviction_enabled(),
     )
     _check_rank_layout(layout)
 

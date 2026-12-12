@@ -13,6 +13,8 @@ from uuid import uuid4
 from sglang.srt.memory.protocol import (
     SNAPSHOT_FORMAT,
     CapacityError,
+    PublishedCapacityError,
+    RestoreRequired,
     SessionError,
     UnknownSessionError,
     validate_boolean,
@@ -57,6 +59,8 @@ class ControlChannel:
                 error_type = {
                     "ValueError": ValueError,
                     "CapacityError": CapacityError,
+                    "PublishedCapacityError": PublishedCapacityError,
+                    "RestoreRequired": RestoreRequired,
                     "UnknownSessionError": UnknownSessionError,
                     "MigrationPending": TimeoutError,
                 }.get(result.get("error_type"), SessionError)
@@ -96,6 +100,7 @@ class WorkerControl:
             "evict": "_migrate",
             "restore": "_migrate",
             "ensure_gpu": "_migrate",
+            "make_gpu_room": "_migrate",
         }
         action = envelope["action"]
         if action not in handlers:
@@ -178,6 +183,13 @@ class WorkerControl:
             from sglang.srt.memory.runtime.residency import ResidencyManager
 
             self.sessions.residency = ResidencyManager(self.sessions, capacity)
+        if envelope["action"] == "make_gpu_room":
+            return self.sessions.residency.make_gpu_room(
+                self.scheduler,
+                envelope["session"],
+                migration_id,
+                instance=envelope.get("instance"),
+            )
         return self._run_migration(envelope, migration_id, version)
 
     def _run_migration(self, envelope, migration_id, version):

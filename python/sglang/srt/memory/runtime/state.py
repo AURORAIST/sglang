@@ -6,7 +6,11 @@ from math import prod
 
 import torch
 
-from sglang.srt.memory.protocol import CapacityError, SessionError
+from sglang.srt.memory.protocol import (
+    CapacityError,
+    PublishedCapacityError,
+    SessionError,
+)
 
 
 def state_bytes_per_session(layer_shapes: Mapping[int, tuple[int, ...]]) -> int:
@@ -91,17 +95,20 @@ class StatePool:
     def free_slots(self) -> int:
         return len(self._free)
 
+    def has_published_capacity(self):
+        return (
+            bool(self._free)
+            and sum(value.role == "published" for value in self._allocated.values())
+            < self.max_published
+        )
+
     def allocate(self, owner, role, transaction=None):
         if role not in {"published", "candidate"} or (role == "candidate") != (
             transaction is not None
         ):
             raise ValueError("Invalid MemT slot role or transaction")
-        if (
-            role == "published"
-            and sum(value.role == "published" for value in self._allocated.values())
-            >= self.max_published
-        ):
-            raise CapacityError("No free MemT Published GPU slot")
+        if role == "published" and not self.has_published_capacity():
+            raise PublishedCapacityError("No free MemT Published GPU slot")
         if not self._free:
             raise CapacityError("No free MemT state slot")
         slot = self._free.pop()

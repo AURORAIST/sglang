@@ -70,7 +70,7 @@ class RuntimeConfig:
         return cls(**value)
 
 
-MIGRATION_ACTIONS = frozenset({"evict", "restore", "ensure_gpu"})
+MIGRATION_ACTIONS = frozenset({"evict", "restore", "ensure_gpu", "make_gpu_room"})
 
 
 def host_capacity_bytes():
@@ -87,3 +87,10 @@ def gpu_published_slots(logical_sessions):
             "MEMT_MAX_GPU_PUBLISHED_SLOTS is outside the logical session limit"
         )
     return slots
+
+
+def auto_eviction_enabled():
+    mode = os.environ.get("MEMT_AUTO_EVICT", "0")
+    if mode not in {"0", "1"}:
+        raise ValueError("MEMT_AUTO_EVICT must be 0 or 1")
+    return mode == "1" and host_capacity_bytes() > 0

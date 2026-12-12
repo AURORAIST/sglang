@@ -134,6 +134,8 @@ class WorkerSessions:
         self.transactions[session] = Transaction(
             transaction, handle, has_memory=self.has_memory[session]
         )
+        if self.residency is not None:
+            self.residency.touch(session)
 
     def transaction(self, session, transaction):
         self.require(session)
@@ -169,6 +171,8 @@ class WorkerSessions:
         self.requests[rid] = PreparedRequest(
             request, StateLease(request, handle), receipt=receipt
         )
+        if self.residency is not None:
+            self.residency.touch(request.session)
 
     def advance(self, rid, count):
         """Record a commit whose forward already wrote the transaction slot."""
@@ -237,6 +241,8 @@ class WorkerSessions:
             "receipts": dict(transaction_state.receipts),
         }
         del self.transactions[session]
+        if self.residency is not None:
+            self.residency.touch(session)
 
     def abort(self, session, transaction):
         transaction_state = self.transaction(session, transaction)

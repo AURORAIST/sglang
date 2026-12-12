@@ -12,7 +12,9 @@ from sglang.srt.memory.protocol import (
     SNAPSHOT_FORMAT,
     CapacityError,
     MemoryRequest,
+    PublishedCapacityError,
     ReceiptStatus,
+    RestoreRequired,
     SessionError,
     TransactionStatus,
     UnknownSessionError,
@@ -25,6 +27,7 @@ from sglang.srt.memory.runtime.config import (
     RETIRE_POLL_SECONDS,
     RETIRE_TIMEOUT_SECONDS,
     RuntimeConfig,
+    auto_eviction_enabled,
     host_capacity_bytes,
 )
 
@@ -64,6 +67,7 @@ class SessionService:
         self.channel = channel
         self.dp_size = dp_size
         self.host_residency = host_capacity_bytes() > 0
+        self.auto_eviction = auto_eviction_enabled()
         self.max_sessions = config.max_sessions_per_rank
         self.max_prefill_tokens = identity["max_prefill_tokens"]
         self.chunk_tokens = identity["chunk_tokens"]
@@ -84,6 +88,7 @@ class SessionService:
             "snapshot_identity": self.snapshot_identity,
             "memory_encoding": self.memory_encoding,
             "host_residency": self.host_residency,
+            "auto_eviction": self.auto_eviction,
         }
 
     def _check_epoch(self, epoch):
@@ -101,7 +106,7 @@ class SessionService:
             if not isinstance(error, (ValueError, SessionError)):
                 state.uncertain = True
                 state.gpu_ready = False
-            if isinstance(error, SessionError) and str(error) == "restore_required":
+            if isinstance(error, RestoreRequired):
                 state.gpu_ready = False
             raise
 
@@ -394,7 +399,9 @@ class SessionService:
 
     async def _begin(self, payload, session, state):
         arguments = self._string_arguments(transaction=payload.get("transaction"))
-        return await self._call(state, "begin", session, **arguments)
+        return await self._allocate_request(
+            state, "begin", session, can_restore=self.auto_eviction, **arguments
+        )
 
     async def _publish(self, payload, session, state):
         arguments = self._string_arguments(transaction=payload.get("transaction"))
@@ -490,6 +497,24 @@ class SessionService:
         state.uncertain = False
         return result
 
+    async def _allocate_request(
+        self, state, action, session, *, can_restore, **payload
+    ):
+        restored = made_room = False
+        while True:
+            try:
+                return await self._call(state, action, session, **payload)
+            except RestoreRequired:
+                if not can_restore or restored:
+                    raise
+                restored = True
+                await self._migrate(state, session, "ensure_gpu", uuid4().hex)
+            except PublishedCapacityError:
+                if not self.auto_eviction or made_room:
+                    raise
+                made_room = True
+                await self._migrate(state, session, "make_gpu_room", uuid4().hex)
+
     async def _ensure_gpu(self, session, state):
         try:
             result = await self._migrate(state, session, "ensure_gpu", uuid4().hex)
@@ -539,10 +564,11 @@ class SessionService:
             state.active_internal = internal.rid
             state.cancelled_query = None
         try:
-            await self._call(
+            await self._allocate_request(
                 state,
                 "prepare",
                 request.session,
+                can_restore=self.host_residency and request.operation == "query",
                 request_id=internal.rid,
                 transaction=payload.get("memt_transaction"),
                 receipt=request.nonce,
