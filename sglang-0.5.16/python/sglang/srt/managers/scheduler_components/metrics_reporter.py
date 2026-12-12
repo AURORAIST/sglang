@@ -684,6 +684,7 @@ class SchedulerMetricsReporter:
             self.stats.fwd_occupancy = self.fwd_occupancy
             self._update_lora_metrics()
             self._log_hicache_stats()
+            self._update_memt_metrics()
             self.metrics_collector.log_stats(self.stats)
             self.scheduler.kv_events_publisher.emit_kv_metrics()
         self.scheduler.kv_events_publisher.publish_kv_events()
@@ -934,6 +935,7 @@ class SchedulerMetricsReporter:
             self.stats.fwd_occupancy = self.fwd_occupancy
             self._update_lora_metrics()
             self._log_hicache_stats()
+            self._update_memt_metrics()
             self.metrics_collector.log_stats(self.stats)
             self.scheduler.kv_events_publisher.emit_kv_metrics()
         self.scheduler.kv_events_publisher.publish_kv_events()
@@ -1070,6 +1072,39 @@ class SchedulerMetricsReporter:
                     self.stats.token_usage / 0.9,
                 )
 
+    def _update_memt_metrics(self):
+        memory = getattr(self.scheduler, "memory", None)
+        if memory is None:
+            return
+
+        snapshot = memory.resource_snapshot()
+        gpu = snapshot.get("gpu", {})
+        host = snapshot.get("host", {})
+        residency = snapshot.get("residency", {})
+
+        self.stats.memt_gpu_total = gpu.get("total_slots", 0)
+        self.stats.memt_gpu_allocated = gpu.get("published_allocated", 0) + gpu.get(
+            "candidate_allocated", 0
+        )
+        self.stats.memt_gpu_free = gpu.get("free_slots", 0)
+        self.stats.memt_gpu_published = gpu.get("published_allocated", 0)
+        self.stats.memt_gpu_candidate = gpu.get("candidate_allocated", 0)
+        self.stats.memt_gpu_deferred = gpu.get("deferred_slots", 0)
+
+        self.stats.memt_host_budget = host.get("budget_bytes", 0)
+        self.stats.memt_host_capacity = host.get("capacity_bytes", 0)
+        self.stats.memt_host_used = host.get("used_bytes", 0)
+        self.stats.memt_host_borrowed = host.get("borrowed_slots", 0)
+
+        self.stats.memt_residency_gpu = residency.get("gpu_resident", 0)
+        self.stats.memt_residency_dram = residency.get("dram_resident", 0)
+        self.stats.memt_residency_unallocated = residency.get("unallocated", 0)
+        self.stats.memt_active_migrations = residency.get("active_migrations", 0)
+        self.stats.memt_failed_cleanup = residency.get("failed_pending_cleanup", 0)
+        self.stats.memt_source_release_pending = residency.get(
+            "source_release_pending", 0
+        )
+
     def update_device_timer(self):
         if not ENABLE_METRICS_DEVICE_TIMER:
             return
@@ -1148,4 +1183,5 @@ class SchedulerMetricsReporter:
             self.stats.num_decode_transfer_queue_reqs = QueueCount.from_reqs(
                 self.scheduler.disagg_decode_transfer_queue.queue, priority_enabled
             )
+        self._update_memt_metrics()
         self.metrics_collector.log_stats(self.stats)

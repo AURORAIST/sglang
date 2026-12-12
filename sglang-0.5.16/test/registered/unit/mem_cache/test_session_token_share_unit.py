@@ -110,7 +110,7 @@ class TestSessionTokenShare(CustomTestCase):
         self.assertEqual(list(r2.origin_input_ids), in1 + out1 + [50, 51])
         r2.output_ids.extend([6, 7])
         r2._refresh_fill_ids()
-        self.session.abort_req()
+        self.session.abort_req(r2)
         self.assertEqual(self.session.committed_origin_len, len(in1))
 
         # Turn 3 must see exactly r1's history — no [50, 51], no doubled out1.
@@ -119,20 +119,22 @@ class TestSessionTokenShare(CustomTestCase):
         self.assertEqual(list(r3.full_untruncated_fill_ids), list(r3.origin_input_ids))
 
         # Two aborted attempts in a row heal idempotently.
-        self.session.abort_req()
+        self.session.abort_req(r3)
         r4 = self._create("r4", [70])
         self.assertEqual(list(r4.origin_input_ids), in1 + out1 + [70])
         self.assertEqual(list(r4.full_untruncated_fill_ids), list(r4.origin_input_ids))
 
     def test_first_turn_abort(self):
-        self._create("r1", [1, 2, 3])
+        r1 = self._create("r1", [1, 2, 3])
         self.assertTrue(self.session._inflight)
-        self.session.abort_req()
+        self.session.abort_req(r1)
         self.assertFalse(self.session._inflight)
         # No finish_req ran: nothing committed, next turn starts from scratch.
         self.assertIsNone(self.session.committed_origin_len)
         r2 = self._create("r2", [4, 5])
         self.assertEqual(list(r2.origin_input_ids), [4, 5])
+        self.session.abort_req(r1)
+        self.assertTrue(self.session.owns_streaming_request(r2))
         self._decode_and_finish(r2, [9])
         r3 = self._create("r3", [6])
         self.assertEqual(list(r3.origin_input_ids), [4, 5, 9, 6])

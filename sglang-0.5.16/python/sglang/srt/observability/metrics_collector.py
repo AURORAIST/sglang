@@ -156,6 +156,24 @@ class SchedulerStats:
     routing_key_running_req_counts: List[int] = field(default_factory=list)
     routing_key_all_req_counts: List[int] = field(default_factory=list)
 
+    # MemT resource snapshot
+    memt_gpu_total: int = 0
+    memt_gpu_allocated: int = 0
+    memt_gpu_free: int = 0
+    memt_gpu_published: int = 0
+    memt_gpu_candidate: int = 0
+    memt_gpu_deferred: int = 0
+    memt_host_budget: int = 0
+    memt_host_capacity: int = 0
+    memt_host_used: int = 0
+    memt_host_borrowed: int = 0
+    memt_residency_gpu: int = 0
+    memt_residency_dram: int = 0
+    memt_residency_unallocated: int = 0
+    memt_active_migrations: int = 0
+    memt_failed_cleanup: int = 0
+    memt_source_release_pending: int = 0
+
 
 ROUTING_KEY_REQ_COUNT_BUCKET_BOUNDS = [1, 2, 3, 5, 7, 10, 20, 50, 100, 200]
 
@@ -679,6 +697,106 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Distribution of routing keys by running+waiting request count (gt < count <= le).",
             labelnames=list(labels.keys()),
             bucket_bounds=ROUTING_KEY_REQ_COUNT_BUCKET_BOUNDS,
+        )
+
+        # =================================================================
+        # MemT resource metrics
+        # =================================================================
+        self.memt_gpu_total = Gauge(
+            name="sglang:memt_gpu_total_slots",
+            documentation="Total number of MemT GPU state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_gpu_allocated = Gauge(
+            name="sglang:memt_gpu_allocated_slots",
+            documentation="Number of allocated MemT GPU state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_gpu_free = Gauge(
+            name="sglang:memt_gpu_free_slots",
+            documentation="Number of free MemT GPU state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_gpu_published = Gauge(
+            name="sglang:memt_gpu_published_slots",
+            documentation="Number of published MemT GPU state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_gpu_candidate = Gauge(
+            name="sglang:memt_gpu_candidate_slots",
+            documentation="Number of candidate MemT GPU state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_gpu_deferred = Gauge(
+            name="sglang:memt_gpu_deferred_slots",
+            documentation="Number of deferred MemT GPU state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_host_budget = Gauge(
+            name="sglang:memt_host_budget_bytes",
+            documentation="MemT host pool byte budget.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_host_capacity = Gauge(
+            name="sglang:memt_host_capacity_bytes",
+            documentation="Current capacity of the MemT host pool in bytes.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_host_used = Gauge(
+            name="sglang:memt_host_used_bytes",
+            documentation="Bytes used in the MemT host pool.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_host_borrowed = Gauge(
+            name="sglang:memt_host_borrowed_slots",
+            documentation="Number of borrowed MemT host state slots.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_residency_gpu = Gauge(
+            name="sglang:memt_residency_gpu_resident",
+            documentation="Number of GPU-resident MemT sessions.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_residency_dram = Gauge(
+            name="sglang:memt_residency_dram_resident",
+            documentation="Number of DRAM-resident MemT sessions.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_residency_unallocated = Gauge(
+            name="sglang:memt_residency_unallocated",
+            documentation="Number of unallocated MemT sessions.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_active_migrations = Gauge(
+            name="sglang:memt_active_migrations",
+            documentation="Number of active MemT migrations.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_failed_cleanup = Gauge(
+            name="sglang:memt_failed_cleanup",
+            documentation="Number of MemT migrations in failed_pending_cleanup phase.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.memt_source_release_pending = Gauge(
+            name="sglang:memt_source_release_pending",
+            documentation="Number of MemT migrations in committed phase (source release pending).",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
         )
 
         # =================================================================
@@ -1369,6 +1487,28 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self.routing_key_all_req_count.set_by_current_observations(
             self.labels, stats.routing_key_all_req_counts
+        )
+
+        # MemT resource metrics
+        self._log_gauge(self.memt_gpu_total, stats.memt_gpu_total)
+        self._log_gauge(self.memt_gpu_allocated, stats.memt_gpu_allocated)
+        self._log_gauge(self.memt_gpu_free, stats.memt_gpu_free)
+        self._log_gauge(self.memt_gpu_published, stats.memt_gpu_published)
+        self._log_gauge(self.memt_gpu_candidate, stats.memt_gpu_candidate)
+        self._log_gauge(self.memt_gpu_deferred, stats.memt_gpu_deferred)
+        self._log_gauge(self.memt_host_budget, stats.memt_host_budget)
+        self._log_gauge(self.memt_host_capacity, stats.memt_host_capacity)
+        self._log_gauge(self.memt_host_used, stats.memt_host_used)
+        self._log_gauge(self.memt_host_borrowed, stats.memt_host_borrowed)
+        self._log_gauge(self.memt_residency_gpu, stats.memt_residency_gpu)
+        self._log_gauge(self.memt_residency_dram, stats.memt_residency_dram)
+        self._log_gauge(
+            self.memt_residency_unallocated, stats.memt_residency_unallocated
+        )
+        self._log_gauge(self.memt_active_migrations, stats.memt_active_migrations)
+        self._log_gauge(self.memt_failed_cleanup, stats.memt_failed_cleanup)
+        self._log_gauge(
+            self.memt_source_release_pending, stats.memt_source_release_pending
         )
 
         self.last_log_time = time.perf_counter()
