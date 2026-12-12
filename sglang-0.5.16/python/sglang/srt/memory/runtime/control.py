@@ -6,6 +6,7 @@ retain native handling. There is no new pickle message, socket or global flush.
 
 import asyncio
 import json
+import logging
 import os
 import re
 from uuid import uuid4
@@ -32,6 +33,8 @@ from sglang.srt.memory.runtime.snapshots import load_snapshot, save_snapshot
 from sglang.srt.memory.runtime.stats import accounting
 
 PREFIX = "memt-control-v1:"
+
+logger = logging.getLogger(__name__)
 
 # Actions that change which sessions hold a GPU slot, so the placement gauges
 # are re-read after them.
@@ -140,7 +143,10 @@ class WorkerControl:
                     **self.sessions.status(session),
                     "memory_read": self.sessions.memory_read[session],
                 }
-        self._account(action, envelope)
+        try:
+            self._account(action, envelope)
+        except Exception:  # noqa: BLE001 - accounting never decides a result
+            logger.warning("MemT accounting failed for action %s", action, exc_info=True)
         return result
 
     def _account(self, action, envelope):
@@ -148,8 +154,11 @@ class WorkerControl:
 
         The account lives here on purpose: this is the process that ranks
         sessions for eviction, so a counter kept by the tokenizer would never be
-        read by the policy that needs it. Rejected calls raise before this runs,
-        so a refused publish or abort never enters the statistics.
+        read by the policy that needs it.
+
+        Query and commit traffic is counted on the fence, because that is where
+        the tokenizer states whether the request completed or was given up: a
+        prepared request that never ran must not look like a read or a write.
         """
         stats = accounting(self.scheduler)
         if stats is None:
@@ -158,18 +167,28 @@ class WorkerControl:
         if not isinstance(session, str):
             return
         tenant = envelope.get("tenant_id")
-        stats.observe(session, tenant)
+        if action == "create":
+            stats.bind(session, tenant, envelope.get("instance"))
+        else:
+            stats.observe(session, tenant)
         if action in ("begin", "publish", "abort"):
             stats.record_transaction(session, action, tenant_id=tenant)
             if action == "publish":
                 observe_publish()
-        elif action == "prepare":
+        elif action == "fence":
             self._account_request(stats, envelope, tenant)
         if action in PLACEMENT_ACTIONS:
             self._observe_placement()
 
     def _account_request(self, stats, envelope, tenant):
+        outcome = envelope.get("outcome")
+        if outcome not in ("completed", "aborted"):
+            # A recovery fence does not describe a client request.
+            return
         request = MemoryRequest.from_rid(envelope["request_id"])
+        if outcome == "aborted":
+            stats.record_abort(request.session, request.operation, tenant_id=tenant)
+            return
         if request.operation == "commit":
             stats.record_commit(
                 request.session,
@@ -177,14 +196,16 @@ class WorkerControl:
                 tenant_id=tenant,
             )
             return
-        stats.record_query(request.session, tenant_id=tenant)
+        stats.record_query(
+            request.session, tokens_read=request.length or 0, tenant_id=tenant
+        )
         if request.session not in self.runtime.kv_sessions:
             return
         # A query that can continue from retained KV did not pay to re-read it.
         try:
             hit = bool(kv_status(self.scheduler, request.session)["resident"])
         except SessionError:
-            # Accounting must never turn a completed prepare into a failure.
+            # Accounting must never turn a completed fence into a failure.
             return
         stats.record_kv_event(request.session, hit=hit, tenant_id=tenant)
 

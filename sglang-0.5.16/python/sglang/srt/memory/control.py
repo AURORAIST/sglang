@@ -294,7 +294,8 @@ def _run_audit(scheduler: Any, envelope: dict) -> Any:
     if action == "stats":
         from sglang.srt.memory.runtime.stats import registry
 
-        return registry.get_stats()
+        tp_size = getattr(getattr(scheduler, "ps", None), "attn_tp_size", 1)
+        return registry.get_stats(tp_size=tp_size)
     if action in ("publish_echo", "publish_confirm"):
         return _run_audit_control(scheduler, envelope)
     raise ValueError(f"Unknown memory audit action {action!r}")

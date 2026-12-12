@@ -651,8 +651,9 @@ class SessionService:
             state.active_query = request.rid
             state.active_internal = internal.rid
             state.cancelled_query = None
-        # Query and commit traffic is accounted by the scheduler that runs this
-        # prepare, in the process that also ranks sessions for eviction.
+        # Query and commit traffic is accounted at the fence, in the process
+        # that also ranks sessions for eviction; a prepared request that never
+        # ran therefore never looks like a read or a write.
         try:
             await self._allocate_request(
                 state,
@@ -680,9 +681,16 @@ class SessionService:
         return request, internal, state, forwarded
 
     async def finish(self, request, internal, state, *, success, result=None):
+        completed = bool(success) and state.cancelled_query != request.rid
         try:
+            # The outcome travels with the fence: the worker counts a read or a
+            # write only for a request that really produced one.
             status = await self._call(
-                state, "fence", request.session, request_id=internal.rid
+                state,
+                "fence",
+                request.session,
+                request_id=internal.rid,
+                outcome="completed" if completed else "aborted",
             )
             if (
                 success

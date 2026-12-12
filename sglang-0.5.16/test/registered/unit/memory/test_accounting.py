@@ -139,14 +139,15 @@ def test_publish_is_accounted_in_the_scheduler_that_ran_it(monkeypatch):
             scheduler, {"action": action, "session": session, **payload}
         )
 
-    call("s1", "create", tenant_id="acme")
+    call("s1", "create", tenant_id="acme", instance="i1")
     call("s1", "prepare", request_id="memt|s1|query|n1")
-    call("s1", "fence", request_id="memt|s1|query|n1")
+    call("s1", "fence", request_id="memt|s1|query|n1", outcome="completed")
     call("s1", "begin", transaction="t1")
     call("s1", "publish", transaction="t1")
 
     counters = store.get_stats()["sessions"]["s1"]
     assert counters["tenant_id"] == "acme"
+    assert counters["partition_id"] == "s1@i1"
     assert counters["queries"] == 1
     assert counters["transactions_begun"] == 1
     assert counters["transactions_published"] == 1
@@ -186,6 +187,151 @@ def test_a_rejected_publish_never_enters_the_statistics(monkeypatch):
     counters = store.get_stats()["sessions"]["s1"]
     assert counters["transactions_published"] == 0
     assert counters["queries"] == 0
+
+
+def _scheduler(monkeypatch, store):
+    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "0")
+    monkeypatch.setenv("MEMT_AUTO_EVICT", "0")
+    monkeypatch.setattr(stats_module, "registry", store)
+    pool = StatePool(
+        {0: (3,)},
+        max_sessions_per_rank=2,
+        max_inflight_commits_per_rank=1,
+        device="cpu",
+    )
+    sessions = WorkerSessions(pool)
+    runtime = SimpleNamespace(worker_sessions=sessions, kv_sessions=set())
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(model=SimpleNamespace(memt_runtime=runtime))
+        ),
+        ps=SimpleNamespace(attn_tp_rank=0, attn_tp_size=2),
+    )
+
+    def call(session, action, **payload):
+        return control.execute_control(
+            scheduler, {"action": action, "session": session, **payload}
+        )
+
+    return call
+
+
+class _BrokenStore(MemoryStore):
+    """A ledger sink whose disk is, for now, unavailable."""
+
+    def __init__(self):
+        super().__init__()
+        self.broken = True
+
+    def append(self, event):
+        if self.broken:
+            raise OSError("ledger store unavailable")
+        super().append(event)
+
+
+def test_ledger_failure_is_visible_and_retryable():
+    broken = _BrokenStore()
+    store = stats_module.MemoryStatsRegistry(ledger=Ledger(store=broken))
+    store.observe("s1", "acme")
+    payload = {"bytes": 4096, "duration": 0.1}
+
+    # The event is not durable, so it must not be remembered as counted either.
+    assert store.record_migration("s1", "m1", "evict", payload) is False
+    counters = store.get_stats()["sessions"]["s1"]
+    assert counters["ledger_failures"] == 1
+    assert counters["migrations"] == 0
+
+    broken.broken = False
+    # Same identifier: the failed attempt did not claim the receipt.
+    assert store.record_migration("s1", "m1", "evict", payload) is True
+    counters = store.get_stats()["sessions"]["s1"]
+    assert counters["migrations"] == 1
+    assert [event.action for event in store.ledger.events()] == ["migrate"]
+
+
+def test_publish_survives_a_failing_ledger(monkeypatch):
+    broken = _BrokenStore()
+    store = stats_module.MemoryStatsRegistry(ledger=Ledger(store=broken))
+    call = _scheduler(monkeypatch, store)
+
+    call("s1", "create", tenant_id="acme", instance="i1")
+    call("s1", "prepare", request_id="memt|s1|query|n1")
+    call("s1", "fence", request_id="memt|s1|query|n1", outcome="completed")
+    # A failing ledger sink must not turn a committed publish into an error.
+    call("s1", "begin", transaction="t1")
+    call("s1", "publish", transaction="t1")
+
+    counters = store.get_stats()["sessions"]["s1"]
+    assert counters["transactions_published"] == 1
+    assert counters["ledger_failures"] >= 1
+    assert store.ledger.events() == []
+
+
+def test_aborted_request_is_counted_but_not_priced(monkeypatch):
+    store = _account()
+    call = _scheduler(monkeypatch, store)
+
+    call("s1", "create", tenant_id="acme", instance="i1")
+    call("s1", "prepare", request_id="memt|s1|query|n2")
+    call("s1", "fence", request_id="memt|s1|query|n2", outcome="aborted")
+
+    counters = store.get_stats()["sessions"]["s1"]
+    assert counters["queries"] == 0
+    assert counters["queries_aborted"] == 1
+    assert counters["saving"] == 0
+    # Nothing ran, so nothing is billed.
+    assert store.ledger.events() == []
+
+
+def test_reused_identifier_belongs_to_the_new_tenant(monkeypatch):
+    store = _account()
+    call = _scheduler(monkeypatch, store)
+
+    call("s1", "create", tenant_id="acme", instance="i1")
+    call("s1", "prepare", request_id="memt|s1|query|n1")
+    call("s1", "fence", request_id="memt|s1|query|n1", outcome="completed")
+    call("s1", "close", instance="i1")
+
+    # Same identifier, different tenant: a new lifecycle, not a continuation.
+    call("s1", "create", tenant_id="beta", instance="i2")
+    call("s1", "prepare", request_id="memt|s1|query|n2")
+    call("s1", "fence", request_id="memt|s1|query|n2", outcome="completed")
+
+    view = store.get_stats()
+    assert view["sessions"]["s1"]["tenant_id"] == "beta"
+    assert view["sessions"]["s1"]["partition_id"] == "s1@i2"
+    assert view["sessions"]["s1"]["queries"] == 1
+    assert view["tenants"]["beta"]["queries"] == 1
+    assert "acme" not in view["tenants"]
+    assert {event.tenant_id for event in store.ledger.events()} == {"acme", "beta"}
+
+
+def test_tenant_summary_carries_cost_and_breakdown():
+    store = _account()
+    store.observe("s1", "acme")
+    store.record_query("s1", 64)
+    store.record_commit("s1", 4096)
+
+    tenant = store.get_stats()["tenants"]["acme"]
+    assert tenant["cost"] == tenant["ledger"]["cost"]
+    assert tenant["ledger"]["by_tier"] == {"kv": 2}
+    assert tenant["ledger"]["by_action"]["read"] == 1
+    assert tenant["ledger"]["by_action"]["write"] == 1
+    assert tenant["queries"] == 1 and tenant["commits"] == 1
+    # Unit accounting follows physical work, not "one call".
+    assert [event.units for event in store.ledger.events()] == [64.0, 4096.0]
+
+
+def test_migration_bytes_are_per_rank_with_tp_size():
+    store = _account()
+    store.observe("s1", "acme")
+    store.record_migration(
+        "s1", "m1", "evict", {"bytes": 1024 * 1024, "duration": 0.2}, tp_size=2
+    )
+
+    entry = stats_module.merge_stats([store.get_stats(tp_size=2)])["sessions"]["s1"]
+    assert entry["migration_bytes"] == 1024 * 1024
+    assert entry["migration_group_bytes"] == 2 * 1024 * 1024
 
 
 def test_rank_accounts_are_summed_not_replaced():
