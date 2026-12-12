@@ -392,6 +392,10 @@ class SessionMemory:
     def get_published_version(self, session_id: str) -> int:
         return self.published.get(session_id, 0)
 
+    def resource_snapshot(self) -> dict:
+        """Return worker-local MemT resource accounting for monitoring."""
+        return self.runtime.worker_sessions.resource_snapshot()
+
     def audit(self) -> dict:
         """Read-only per-session accounting for acceptance tests."""
         return {

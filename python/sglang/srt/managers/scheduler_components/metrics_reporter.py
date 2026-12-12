@@ -523,6 +523,21 @@ class SchedulerMetricsReporter:
         self.spec_num_block_accept_tokens = 0
         self.spec_num_cap_tokens = 0
 
+    def _update_memt_metrics(self) -> None:
+        """Publish the current MemT resource snapshot when this model has one."""
+        memory = getattr(self.scheduler, "memory", None)
+        collector = self.metrics_collector
+        if memory is None or collector is None:
+            return
+        log_memt_metrics = getattr(collector, "log_memt_metrics", None)
+        if not callable(log_memt_metrics):
+            return
+        try:
+            log_memt_metrics(memory.resource_snapshot())
+        except Exception:
+            # Monitoring must never change request, publish, or migration outcomes.
+            logger.exception("Failed to collect MemT resource metrics")
+
     def report_prefill_stats(
         self,
         batch: Optional[ScheduleBatch],
@@ -684,6 +699,7 @@ class SchedulerMetricsReporter:
             self.stats.fwd_occupancy = self.fwd_occupancy
             self._update_lora_metrics()
             self._log_hicache_stats()
+            self._update_memt_metrics()
             self.metrics_collector.log_stats(self.stats)
             self.scheduler.kv_events_publisher.emit_kv_metrics()
         self.scheduler.kv_events_publisher.publish_kv_events()
@@ -1148,4 +1164,5 @@ class SchedulerMetricsReporter:
             self.stats.num_decode_transfer_queue_reqs = QueueCount.from_reqs(
                 self.scheduler.disagg_decode_transfer_queue.queue, priority_enabled
             )
+        self._update_memt_metrics()
         self.metrics_collector.log_stats(self.stats)

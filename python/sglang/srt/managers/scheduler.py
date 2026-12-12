@@ -1040,6 +1040,12 @@ class Scheduler(
             metrics_collector_context=self.metrics_collector_context,
             metrics_collector=self.metrics_collector,
         )
+        if self.memory is not None and self.metrics_collector is not None:
+            enable_memt_metrics = getattr(
+                self.metrics_collector, "enable_memt_metrics", None
+            )
+            if callable(enable_memt_metrics):
+                enable_memt_metrics()
 
     def init_schedule_policy(self):
         # Init schedule policy and new token estimation
