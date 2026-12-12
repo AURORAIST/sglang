@@ -183,7 +183,6 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
 
     if envelope["rank"] == rank:
         audit_slots = is_audit_rid(rid) and envelope.get("action") == "audit"
-        audit_resources = audit_slots
         if is_audit_rid(rid):
             try:
                 result["result"] = _run_audit(scheduler, envelope)
