@@ -5,7 +5,7 @@ never parked in a session of its own. SGLang owns the lifecycle, so it also owns
 *when* memory state becomes resident and when it is released:
 
 * ``open`` creates the native session first, with the caller's own parameters,
-  and only then attaches memory state to it. A memory open never substitutes its
+  and only then registers it for memory. A memory open never substitutes its
   own session object for the native one; if attaching fails the native session
   is rolled back.
 * ``close`` is called when a native close has *completed*: either immediately
@@ -76,7 +76,7 @@ class SessionMemory:
     # -- session lifecycle --
 
     def open(self, recv_req: Any) -> Any:
-        """Open the native session, then materialize memory for it."""
+        """Open the native session, then register it for memory."""
         from sglang.srt.managers.io_struct import OpenSessionReqOutput
 
         session_id = recv_req.session_id
@@ -91,7 +91,7 @@ class SessionMemory:
         """Give an existing native session its memory state."""
         if session_id in self.versions:
             return True
-        adopted = session_id in self.runtime.worker_sessions.pool.sessions
+        adopted = self.runtime.worker_sessions.contains(session_id)
         if not adopted:
             try:
                 # The native session already exists, so MemT must not open one.
@@ -126,20 +126,18 @@ class SessionMemory:
                 # keep MemT's register of retained sessions truthful so its own
                 # close does not look for a session that is already gone.
                 self.runtime.kv_sessions.discard(session_id)
-            try:
-                self._control({"action": "close", "session": session_id})
-            except Exception as error:
-                logger.warning(
-                    "Memory session close failed for %s: %s", session_id, error
-                )
-        finally:
-            self._closing.discard(session_id)
+            self._control({"action": "close", "session": session_id})
+        except Exception as error:
+            logger.warning("Memory session close failed for %s: %s", session_id, error)
+        else:
             self.pending_commit.discard(session_id)
             self.publishing.discard(session_id)
             self.versions.pop(session_id, None)
             self.published.pop(session_id, None)
             self.invalidation_pending.discard(session_id)
             self._stamp_version(session_id, None)
+        finally:
+            self._closing.discard(session_id)
 
     def on_native_closed(self, session_id: str) -> None:
         """Hook for ``SessionController`` once native KV is fully released."""

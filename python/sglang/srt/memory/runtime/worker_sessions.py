@@ -41,23 +41,36 @@ class WorkerSessions:
         self.transactions = {}
         self.requests = {}
         self.latest = {}
-        self.memory_read = {}
+        self.memory_read = {}  # Also registers sessions without a GPU slot.
         self.has_memory = {}
 
     def create(self, session, source=None, *, memory_read=True):
-        if session in self.pool.sessions:
+        if self.contains(session):
             raise SessionError("Session already exists")
-        self.pool.ensure(session, source=source)
+        if len(self.memory_read) >= self.pool.max_sessions:
+            raise CapacityError("MemT session capacity exhausted")
+        if source is not None:
+            self.require(source)
+            if source in self.pool.sessions:
+                self.pool.ensure(session, source=source)
         self.memory_read[session] = memory_read
         self.has_memory[session] = (
             self.has_memory[source] if source is not None else False
         )
 
+    def contains(self, session):
+        return session in self.memory_read
+
     def require(self, session):
-        if session not in self.pool.sessions:
+        if not self.contains(session):
             # Distinct class: the service drops its tokenizer entry only for
             # this error, so it must not be reported for a session that exists.
             raise UnknownSessionError("Unknown session; create_session first")
+
+    def _ensure_published_slot(self, session):
+        if session not in self.pool.sessions:
+            self.pool.ensure(session)
+        return self.pool.sessions[session]
 
     def has_active_request(self, session):
         return any(
@@ -82,8 +95,13 @@ class WorkerSessions:
             raise SessionError("Session already has a transaction")
         if len(self.transactions) >= self.pool.max_commits:
             raise CapacityError("Transaction capacity exhausted")
+        published = self._ensure_published_slot(session)
         slot = self.pool.take_slot()
-        self._copy(self.pool.sessions[session], slot)
+        try:
+            self._copy(published, slot)
+        except BaseException:
+            self.pool.return_slot(slot)
+            raise
         self.transactions[session] = Transaction(
             transaction, slot, has_memory=self.has_memory[session]
         )
@@ -101,7 +119,6 @@ class WorkerSessions:
         self.require(request.session)
         if self.has_active_request(request.session):
             raise SessionError("Session has an active request")
-        slot = self.pool.sessions[request.session]
         if request.operation == "commit":
             transaction_state = self.transaction(request.session, transaction)
             if len(transaction_state.receipts) >= MAX_TRANSACTION_RECEIPTS:
@@ -114,6 +131,8 @@ class WorkerSessions:
                 )
             slot = transaction_state.slot
             transaction_state.receipts[receipt] = ReceiptStatus.PENDING
+        else:
+            slot = self._ensure_published_slot(request.session)
         self.requests[rid] = PreparedRequest(request, slot, receipt=receipt)
 
     def advance(self, rid, count):
@@ -188,7 +207,7 @@ class WorkerSessions:
         }
 
     def reset(self, session, *, close=False):
-        if close and session not in self.pool.sessions:
+        if close and not self.contains(session):
             # A close whose acknowledgement was lost is retried against a worker
             # that already applied it. Repeating the request must reach the same
             # state, not raise: the tokenizer cannot distinguish "never applied"
@@ -199,11 +218,14 @@ class WorkerSessions:
         self.fence(session)
         if session in self.transactions:
             self.abort(session, self.transactions[session].id)
-        for storage in self.pool.storage.values():
-            storage[self.pool.sessions[session]].zero_()
-        self.latest.pop(session, None)
-        self.has_memory[session] = False
         if close:
             self.pool.release(session)
             self.memory_read.pop(session, None)
             self.has_memory.pop(session, None)
+        else:
+            slot = self.pool.sessions.get(session)
+            if slot is not None:
+                for storage in self.pool.storage.values():
+                    storage[slot].zero_()
+            self.has_memory[session] = False
+        self.latest.pop(session, None)

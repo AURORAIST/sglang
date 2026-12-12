@@ -18,7 +18,11 @@ class FakePool:
 class FakeWorkerSessions:
     def __init__(self) -> None:
         self.pool = FakePool()
+        self.registered: set[str] = set()
         self.requests: dict[str, object] = {}
+
+    def contains(self, session: str) -> bool:
+        return session in self.registered
 
 
 class FakeRuntime:
@@ -84,10 +88,10 @@ def mount(monkeypatch) -> tuple[SessionMemory, FakeRuntime, FakeScheduler, list]
         calls.append(dict(envelope))
         session = envelope["session"]
         if envelope["action"] == "create":
-            runtime.worker_sessions.pool.sessions[session] = 0
+            runtime.worker_sessions.registered.add(session)
             return {"status": "new"}
         if envelope["action"] == "close":
-            runtime.worker_sessions.pool.sessions.pop(session, None)
+            runtime.worker_sessions.registered.discard(session)
             runtime.kv_sessions.discard(session)
             return {"status": "closed"}
         if envelope["action"] == "fence":
@@ -109,7 +113,8 @@ def test_open_creates_the_native_session_before_memory(mount):
     # memory only attaches to it.
     assert scheduler.session_controller.opened == ["s1"]
     assert calls == [{"action": "create", "session": "s1", "retain_kv": False}]
-    assert runtime.worker_sessions.pool.sessions == {"s1": 0}
+    assert runtime.worker_sessions.contains("s1")
+    assert runtime.worker_sessions.pool.sessions == {}
     # SGLang owns the native KV, so it registers the session with MemT.
     assert runtime.kv_sessions == {"s1"}
     assert memory.version("s1") == 0
@@ -126,13 +131,14 @@ def test_open_is_idempotent(mount):
 
 def test_open_adopts_a_session_the_client_already_created(mount):
     memory, runtime, scheduler, calls = mount
-    runtime.worker_sessions.pool.sessions["s1"] = 0
+    runtime.worker_sessions.registered.add("s1")
 
     output = memory.open(SimpleNamespace(session_id="s1"))
 
     assert output.success is True
     assert calls == []
     assert memory.handles("s1")
+    assert runtime.worker_sessions.pool.sessions == {}
     assert scheduler.tree_cache.stamps == {"s1": 0}
 
 
@@ -191,6 +197,27 @@ def test_close_is_idempotent(mount):
     memory.on_native_closed("s1")
 
     assert [call["action"] for call in calls] == ["create", "close"]
+
+
+def test_native_close_keeps_registration_for_retry_on_worker_failure(
+    mount, monkeypatch
+):
+    memory, runtime, _, _ = mount
+    memory.open(SimpleNamespace(session_id="s1"))
+    control = memory._control
+
+    def fail_close(envelope):
+        raise RuntimeError("slot release failed")
+
+    monkeypatch.setattr(memory, "_control", fail_close)
+    memory.on_native_closed("s1")
+    assert memory.handles("s1")
+    assert runtime.worker_sessions.contains("s1")
+
+    monkeypatch.setattr(memory, "_control", control)
+    memory.on_native_closed("s1")
+    assert not memory.handles("s1")
+    assert not runtime.worker_sessions.contains("s1")
 
 
 def test_close_keeps_memt_register_truthful_when_native_kv_is_gone(mount):

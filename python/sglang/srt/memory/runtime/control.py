@@ -204,7 +204,8 @@ class WorkerControl:
         session = envelope["session"]
         if session in self.runtime.kv_sessions:
             close_kv(self.scheduler, session)
-            self.runtime.kv_sessions.remove(session)
+            # The native close callback may already have removed this entry.
+            self.runtime.kv_sessions.discard(session)
         self.sessions.reset(session, close=True)
 
     def _snapshot_slot(self, envelope, *, require_transaction):
@@ -216,7 +217,8 @@ class WorkerControl:
         elif require_transaction or session in self.sessions.transactions:
             raise SessionError("Import or pending writes require a transaction")
         else:
-            slot = self.sessions.pool.sessions[session]
+            # An empty session exports metadata only, even before its first query.
+            slot = self.sessions.pool.sessions.get(session)
         if self.sessions.has_active_request(session):
             raise SessionError("Snapshot requires no active request")
         return slot

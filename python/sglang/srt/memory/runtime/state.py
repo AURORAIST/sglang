@@ -90,6 +90,7 @@ class StatePool:
         self.sessions[session] = slot
 
     def release(self, session: str) -> None:
-        slot = self.sessions.pop(session, None)
+        slot = self.sessions.get(session)
         if slot is not None:
             self.return_slot(slot)
+            del self.sessions[session]
