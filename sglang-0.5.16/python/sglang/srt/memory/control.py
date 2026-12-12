@@ -63,8 +63,17 @@ def audit_state(scheduler: Any) -> dict:
     use, and who is holding it (session slots vs requests in the batch).
     """
     state: dict = {"rank": scheduler.ps.dp_rank or 0}
+    from sglang.srt.memory.runtime.stats import registry
+
+    # Cumulative bytes and failures of this rank's account. The gauge is
+    # sampled on the scheduler tick, so a short migration can complete between
+    # two samples; this is the number that cannot miss one.
+    state["accounting"] = registry.summary()
     memory = getattr(scheduler, "memory", None)
     state["sessions"] = memory.audit() if memory is not None else {}
+    state["memt_resources"] = (
+        memory.resource_snapshot() if memory is not None else {}
+    )
     worker = getattr(getattr(memory, "runtime", None), "worker_sessions", None)
     if worker is not None:
         state["memt_slots"] = worker.audit_slots()
@@ -115,10 +124,14 @@ def audit_state(scheduler: Any) -> dict:
 
 
 def _active_pool_idxs(scheduler: Any) -> set:
-    running = getattr(scheduler, "running_batch", None)
+    batches = [
+        getattr(scheduler, "running_batch", None),
+        getattr(scheduler, "last_batch", None),
+    ]
     return {
         req.req_pool_idx
-        for req in getattr(running, "reqs", ())
+        for batch in batches
+        for req in getattr(batch, "reqs", ())
         if getattr(req, "req_pool_idx", None) is not None
     }
 
@@ -250,7 +263,26 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                         {"tp_rank": tp_rank, **value["result"]["memt_slots"]}
                         for tp_rank, value in enumerate(values)
                     ],
+                    "tp_memt_resources": [
+                        {
+                            "tp_rank": tp_rank,
+                            **value["result"].get("memt_resources", {}),
+                        }
+                        for tp_rank, value in enumerate(values)
+                    ],
                 },
+            }
+        if envelope.get("action") == "stats" and result["ok"]:
+            # Each TP rank keeps its own account. Merging inside the process
+            # makes every reply identical, so the answer cannot depend on which
+            # rank's reply the tokenizer happens to receive.
+            from sglang.srt.memory.runtime.stats import merge_stats
+
+            result = {
+                **result,
+                "result": merge_stats(
+                    [value["result"] for value in values if value["ok"]]
+                ),
             }
     return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
@@ -259,6 +291,10 @@ def _run_audit(scheduler: Any, envelope: dict) -> Any:
     action = envelope.get("action")
     if action == "audit":
         return audit_state(scheduler)
+    if action == "stats":
+        from sglang.srt.memory.runtime.stats import registry
+
+        return registry.get_stats()
     if action in ("publish_echo", "publish_confirm"):
         return _run_audit_control(scheduler, envelope)
     raise ValueError(f"Unknown memory audit action {action!r}")

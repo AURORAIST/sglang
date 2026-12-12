@@ -2,7 +2,6 @@
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Optional
 
 
 class LRUPolicy:
@@ -35,39 +34,28 @@ class LRUPolicy:
 
 
 class EconomicPolicy(LRUPolicy):
-    """Rank candidates by their tax load (rho) and net benefit.
-    
-    Sessions with high rho (expensive context tax) are kept; sessions with
-    low benefit or high relative write cost are evicted first.
+    """Evict the session with the highest tax load first.
+
+    ``rho`` is the ledger's break-even ratio: a session whose resident copy has
+    cost more writes than its reads saved has ``rho > 1`` and is the first to
+    go; a session that pays for itself has ``rho < 1`` and stays. Sessions with
+    no history keep their LRU position, which is why the LRU order is the
+    tie-break rather than the whole answer.
     """
-    
-    def __init__(self):
-        super().__init__()
-        from sglang.srt.memory.runtime.stats import registry
-        self.registry = registry
 
     def order_candidates(self, eligible: Sequence[str]) -> list[str]:
-        if not self.registry.ledger:
-            return super().order_candidates(eligible)
-            
-        # Get economic insights for all eligible sessions
-        stats = self.registry.get_stats()
-        
-        def rank_key(session_id: str):
-            session_stats = stats.get(session_id, {})
-            economic = session_stats.get("economic", {})
-            # rho < 1.0 means profitable (keep it), rho > 1.0 means expensive (evict it)
-            # We want to evict HIGHER rho first if they are > 1.0, 
-            # but if they are profitable, we prioritize keeping them.
-            # Default rho is 1.0 (neutral)
-            rho = economic.get("rho", 1.0)
-            
-            # Simple ranking:
-            # 1. Non-profitable sessions (rho > 1.0) ranked by rho (higher is worse)
-            # 2. Profitable sessions (rho <= 1.0) ranked by rho (lower is better, so higher rank)
-            # To evict first, we want the "worst" sessions at the front of the list.
-            return -rho 
+        from sglang.srt.memory.runtime.stats import registry
 
-        # Sort by economic value (worst first)
-        ordered = sorted(eligible, key=rank_key, reverse=True)
-        return ordered
+        if registry.ledger is None:
+            return super().order_candidates(eligible)
+
+        position = {
+            session: index
+            for index, session in enumerate(super().order_candidates(eligible))
+        }
+        rho = registry.economics()
+        # Higher rho first; unknown loads stay neutral and follow LRU.
+        return sorted(
+            eligible,
+            key=lambda session: (-rho.get(session, 1.0), position[session]),
+        )

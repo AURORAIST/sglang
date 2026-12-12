@@ -20,17 +20,21 @@ from .events import TIER_NAMES, Action, action_name, tier_name
 
 # Illustrative defaults in GPU-seconds. Override per deployment.
 # KV is nearly free to write (a prefill) and free to read on a hit.
+# Matrix memory costs one commit to write and is free to read, because the state
+# is resident instead of being re-injected into the prompt.
 # Retrieval is cheap to write but pays an ANN + context tax per read.
 # LoRA is expensive to train but cheap to read.
 # Base is a global offline retrain and is never an online action.
 DEFAULT_WRITE_COST = {
     "kv": 0.0,
+    "matrix": 1.0,
     "retrieval": 1.0,
     "lora": 1000.0,
     "base": 1_000_000.0,
 }
 DEFAULT_READ_COST = {
     "kv": 0.0,
+    "matrix": 0.0,
     "retrieval": 10.0,
     "lora": 0.5,
     "base": 0.0,
@@ -112,7 +116,8 @@ def operation_cost(params, tier, action, units=1):
         raise ValueError("units must be a positive number")
     if verb == Action.READ.value:
         return params.read_cost[name] * units
-    if verb == Action.WRITE.value:
+    if verb in (Action.WRITE.value, Action.PROMOTE.value):
+        # Promotion is the one-off write that makes a candidate readable.
         return params.write_cost[name] * units
     if verb == Action.EVICT.value:
         # Evictions are bookkeeping only: deleting costs nothing.
@@ -136,10 +141,11 @@ def baseline_saving(params, tier, action, units, baseline_tier):
 
     Positive means the chosen tier is cheaper than the baseline for this
     operation; negative means it costs more and must be repaid by later reads.
-    Only read and write are comparable; migrations and evictions return zero.
+    Only read, write and promote are comparable; migrations and evictions
+    return zero.
     """
     verb = action_name(action)
-    if verb not in (Action.READ.value, Action.WRITE.value):
+    if verb not in (Action.READ.value, Action.WRITE.value, Action.PROMOTE.value):
         return 0.0
     actual = operation_cost(params, tier, verb, units)
     baseline = operation_cost(params, baseline_tier, verb, units)

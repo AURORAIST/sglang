@@ -83,6 +83,7 @@ class EvictionCoordinator:
 
     def make_room(self, scheduler, requester, request_id, instance):
         # Imported here because the policy uses the residency failure contract.
+        from sglang.srt.memory.runtime.metrics import observe_eviction
         from sglang.srt.memory.runtime.residency import MigrationPending
 
         manager = self.residency
@@ -105,6 +106,7 @@ class EvictionCoordinator:
             )
             if all(available for available, _ in votes):
                 self._remember(journal, request_id, EvictionAttempt(finished=True))
+                observe_eviction("not_needed")
                 return {"evicted": None}
             common = set.intersection(*(set(candidates) for _, candidates in votes))
             victim = next(
@@ -112,6 +114,7 @@ class EvictionCoordinator:
             )
             if victim is None:
                 self.decisions["no_common_victim"] += 1
+                observe_eviction("no_common_victim")
                 raise CapacityError("No idle MemT GPU session can be evicted")
             session, victim_instance, version = victim
             digest = sha256(f"{requester}:{instance}:{request_id}".encode()).hexdigest()
@@ -137,9 +140,11 @@ class EvictionCoordinator:
                 attempt.finished = True
                 attempt.error = (type(error), str(error))
                 self.decisions["failed"] += 1
+                observe_eviction("error")
                 raise
             attempt.finished = True
             self.decisions["evicted"] += 1
+            observe_eviction("evicted")
         if attempt.error is not None:
             error_type, message = attempt.error
             raise error_type(message)

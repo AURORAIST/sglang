@@ -16,6 +16,10 @@ from sglang.srt.memory.runtime.config import auto_eviction_enabled, memory_polic
 from sglang.srt.memory.runtime.eviction import EvictionCoordinator
 from sglang.srt.memory.runtime.host_state import HostStatePool
 from sglang.srt.memory.runtime.policy import EconomicPolicy, LRUPolicy
+from sglang.srt.memory.runtime.stats import (
+    account_migration,
+    account_migration_failure,
+)
 from sglang.srt.memory.runtime.transfer import TransferError, TransferManager
 
 
@@ -32,6 +36,7 @@ class Migration:
     source: object
     target: object
     phase: str = "prepared"
+    stats: dict | None = None
 
 
 class ResidencyManager:
@@ -45,7 +50,7 @@ class ResidencyManager:
         self.results = {}
         self.pending_close = set()
         
-        policy = EconomicPolicy() if memory_policy() == "economic" else LRUPolicy()
+        policy = LRUPolicy() if memory_policy() != "economic" else EconomicPolicy()
         self.eviction = (
             EvictionCoordinator(self, policy) if auto_eviction_enabled() else None
         )
@@ -77,6 +82,33 @@ class ResidencyManager:
         if session in self.pending_close:
             raise MigrationPending("MemT session is closing")
         return self.state(session)
+
+    def snapshot(self) -> dict:
+        counts = {
+            "gpu_resident": 0,
+            "dram_resident": len(self.cold),
+            "unallocated": 0,
+            "active_migrations": len(self.active),
+            "failed_pending_cleanup": 0,
+            "source_release_pending": 0,
+            "pending_close": len(self.pending_close),
+        }
+
+        for op in self.active.values():
+            if op.phase == "failed_pending_cleanup":
+                counts["failed_pending_cleanup"] += 1
+            if op.phase == "committed":
+                counts["source_release_pending"] += 1
+
+        for session in self.sessions.memory_read:
+            if session in self.active or session in self.cold:
+                continue
+            if self.gpu.published(session):
+                counts["gpu_resident"] += 1
+            else:
+                counts["unallocated"] += 1
+
+        return counts
 
     def require_gpu_access(self, session):
         if self.admission_state(session) == "dram_resident":
@@ -134,6 +166,9 @@ class ResidencyManager:
             self.eviction.forget(session)
 
     def _result(self, session, version, migration_id):
+        # Deliberately free of rank-local measurements: every TP rank returns
+        # this value and they are compared for agreement, so a transfer's
+        # duration (which differs per rank) cannot be part of it.
         return {
             "residency": self.state(session),
             "published_version": version,
@@ -212,9 +247,9 @@ class ResidencyManager:
             return
         try:
             if operation.action == "evict":
-                self.transfer.copy_gpu_to_host(operation.source, operation.target)
+                operation.stats = self.transfer.copy_gpu_to_host(operation.source, operation.target)
             else:
-                self.transfer.copy_host_to_gpu(operation.source, operation.target)
+                operation.stats = self.transfer.copy_host_to_gpu(operation.source, operation.target)
         except TransferError as error:
             if not error.settled:
                 operation.phase = "failed_pending_cleanup"
@@ -416,6 +451,13 @@ class ResidencyManager:
                 lambda: self._rollback(session, migration_id, instance),
                 pending=True,
             )
+            if not (
+                isinstance(error, CapacityError)
+                or not self.sessions.contains(session)
+            ):
+                # A transfer that raised is a failure, never a cost; capacity
+                # refusals are admission retries and are not counted at all.
+                account_migration_failure(scheduler, session, action, error)
             if (
                 not (retry_capacity and isinstance(error, PublishedCapacityError))
                 and self.sessions.contains(session)
@@ -426,7 +468,11 @@ class ResidencyManager:
             raise error
         self._vote(scheduler, lambda: self._commit(session, operation), pending=True)
         self._vote(scheduler, lambda: self._release_source(operation), pending=True)
+        stats = operation.stats
         del self.active[session]
         result = self._result(session, version, migration_id)
         self._remember(session, migration_id, action, expected, version, result)
+        # Accounted where the transfer actually finished: a short migration can
+        # complete between two gauge samples, and its bytes would be lost.
+        account_migration(scheduler, session, migration_id, action, stats)
         return result

@@ -17,6 +17,9 @@ class Tier(str, Enum):
     """Storage tiers ordered from cheapest-write to most-expensive-write."""
 
     KV = "kv"
+    # MemT matrix memory: written once per committed turn, then read without
+    # re-injecting context. It sits between KV (session-local) and retrieval.
+    MATRIX = "matrix"
     RETRIEVAL = "retrieval"
     LORA = "lora"
     BASE = "base"
@@ -25,6 +28,8 @@ class Tier(str, Enum):
 class Action(str, Enum):
     READ = "read"
     WRITE = "write"
+    # A candidate promoted to published memory: one write at the target tier.
+    PROMOTE = "promote"
     MIGRATE = "migrate"
     EVICT = "evict"
 

@@ -130,6 +130,14 @@ def auto_eviction_enabled():
     return mode == "1" and host_capacity_bytes() > 0
 
 
+def prefetch_enabled():
+    """Let the background optimizer restore idle sessions it judges cheap."""
+    mode = os.environ.get("MEMT_AUTO_PREFETCH", "0")
+    if mode not in {"0", "1"}:
+        raise ValueError("MEMT_AUTO_PREFETCH must be 0 or 1")
+    return mode == "1" and host_capacity_bytes() > 0
+
+
 def coordinated_admission(envelope):
     return (
         envelope.get("action") in {"begin", "prepare"}

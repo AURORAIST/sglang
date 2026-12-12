@@ -1,5 +1,6 @@
 """Synchronous, lossless transfer of complete Published memory slots."""
 
+import time
 import torch
 
 from sglang.srt.memory.protocol import SessionError
@@ -17,14 +18,19 @@ class TransferManager:
         self.host = host_pool
 
     def copy_gpu_to_host(self, gpu, host):
-        self._copy(gpu, host, to_host=True)
+        return self._copy(gpu, host, to_host=True)
 
     def copy_host_to_gpu(self, host, gpu):
-        self._copy(gpu, host, to_host=False)
+        return self._copy(gpu, host, to_host=False)
 
     def _copy(self, gpu, host, *, to_host):
         slot = self.gpu.validate(gpu, owner=host.owner, role="published")
         gpu_layers = {layer: tensor[slot] for layer, tensor in self.gpu.storage.items()}
+        
+        # Calculate total bytes
+        total_bytes = sum(tensor.element_size() * tensor.nelement() for tensor in gpu_layers.values())
+        start_time = time.time()
+        
         with self.host.borrow(host, gpu.owner) as host_layers:
             if gpu_layers.keys() != host_layers.keys() or any(
                 tensor.shape != host_layers[layer].shape
@@ -56,3 +62,9 @@ class TransferManager:
                     stream.synchronize()
                 except RuntimeError as error:
                     raise TransferError(str(error), settled=False) from error
+        
+        return {
+            "bytes": total_bytes,
+            "duration": time.time() - start_time,
+            "success": True
+        }

@@ -302,6 +302,19 @@ class WorkerSessions:
         }
         del self.transactions[session]
 
+    def resource_snapshot(self) -> dict:
+        return {
+            "gpu": self.pool.snapshot(),
+            "host": self.residency.host.snapshot() if self.residency is not None else {},
+            "residency": self.residency.snapshot() if self.residency is not None else {},
+            "sessions": {
+                "logical": len(self.memory_read),
+                "active_leases": len(self.requests),
+                "retiring_leases": len(self.retiring),
+                "transactions": len(self.transactions),
+            },
+        }
+
     def audit_slots(self):
         pool = self.pool
         host = self.residency.host if self.residency is not None else None

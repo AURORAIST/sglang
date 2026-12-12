@@ -146,6 +146,25 @@ class HostStatePool:
         with self._lock:
             return sum(len(chunk.allocated) for chunk in self._chunks.values())
 
+    def snapshot(self) -> dict:
+        with self._lock:
+            used_slots = self.used_slots()
+            borrowed_slots = sum(len(chunk.borrows) for chunk in self._chunks.values())
+            borrow_refs = sum(
+                sum(chunk.borrows.values()) for chunk in self._chunks.values()
+            )
+            return {
+                "budget_bytes": self.max_slots * self.slot_bytes,
+                "capacity_bytes": self._capacity * self.slot_bytes,
+                "used_bytes": used_slots * self.slot_bytes,
+                "total_slots": self._capacity,
+                "allocated_slots": used_slots,
+                "free_slots": self._capacity - used_slots,
+                "borrowed_slots": borrowed_slots,
+                "borrow_refs": borrow_refs,
+                "chunk_count": len(self._chunks),
+            }
+
     def shrink_empty_chunks(self):
         with self._lock:
             empty = [

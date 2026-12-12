@@ -1,6 +1,7 @@
 """Tokenizer-owned leases and worker-confirmed transactions on one server."""
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from time import monotonic
 from uuid import uuid4
@@ -21,7 +22,7 @@ from sglang.srt.memory.protocol import (
     validate_payload,
     validate_session_id,
 )
-from sglang.srt.memory.runtime.stats import registry
+from sglang.srt.memory.runtime.stats import merge_stats
 from sglang.srt.memory.runtime.config import (
     MAX_CONTROL_ARGUMENT_LENGTH,
     RETIRE_POLL_SECONDS,
@@ -30,6 +31,8 @@ from sglang.srt.memory.runtime.config import (
     auto_eviction_enabled,
     host_capacity_bytes,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -50,6 +53,7 @@ class Session:
     restore_task: asyncio.Task | None = None
     migration: tuple[str, str, int | None] | None = None
     instance: str = field(default_factory=lambda: uuid4().hex)
+    tenant_id: str = "default"
     # None means unallocated or unknown. Only a known cold session needs an
     # ensure_gpu RPC before prepare; the worker remains authoritative.
     gpu_ready: bool | None = None
@@ -209,10 +213,6 @@ class SessionService:
         if action == "acquire":
             return await self._acquire(session, state, ttl)
         
-        # Record transaction events
-        if action in {"begin", "publish", "abort"}:
-            registry.record_transaction(session, action)
-
         state = self._owned(
             session,
             payload.get("lease"),
@@ -292,11 +292,15 @@ class SessionService:
         validate_boolean(retain_kv, "retain_kv")
         memory_read = payload.get("memory_read", True)
         validate_boolean(memory_read, "memory_read")
+        tenant_id = payload.get("tenant_id", "default")
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("tenant_id must be a non-empty string")
         state = Session(
             min(candidates, key=lambda rank: (counts[rank], rank)),
             busy=True,
             retain_kv=retain_kv,
             memory_read=memory_read,
+            tenant_id=tenant_id,
         )
         self.sessions[session] = state
         if source_state:
@@ -309,6 +313,9 @@ class SessionService:
                 source=source,
                 retain_kv=retain_kv,
                 memory_read=memory_read,
+                # The scheduler keeps the account, so it has to learn the tenant
+                # once; every later event is attributed from this map.
+                tenant_id=tenant_id,
             )
             return {"session": session, "epoch": self.epoch, **result}
         except (SessionError, ValueError):
@@ -451,6 +458,62 @@ class SessionService:
         self._clear_context(state)
         return await self._call(state, "kv_reset", session)
 
+    async def rank_stats(self):
+        """Aggregate the account each scheduler rank keeps for itself.
+
+        The numbers are written where placement is decided, so asking the ranks
+        is the only way to read the same values the eviction policy sees.
+        """
+        from sglang.srt.memory.control import call_rank
+
+        manager = self.channel().manager
+        payloads, errors = [], {}
+        for rank in range(self.dp_size):
+            try:
+                payloads.append(await call_rank(manager, rank, "stats"))
+            except Exception as error:  # noqa: BLE001 - one rank must not hide the rest
+                errors[rank] = str(error)
+        stats = merge_stats(payloads)
+        if errors:
+            stats["errors"] = errors
+        return stats
+
+    async def prefetch(self, session):
+        """Restore one idle session to the GPU under a lease of its own.
+
+        A session nobody holds is the only one the optimizer may touch: taking
+        the lease of a client would corrupt its turn. Restoring an already
+        resident session is a no-op in the worker, so this stays idempotent.
+        """
+        state = self.sessions.get(session)
+        if state is None or state.busy:
+            return False
+        if state.token and self.clock() < state.expires:
+            return False
+        acquired = await self.control(
+            {"action": "acquire", "session": session, "ttl": DEFAULT_LEASE_SECONDS}
+        )
+        lease = acquired["lease"]
+        try:
+            await self.control(
+                {
+                    "action": "restore",
+                    "session": session,
+                    "lease": lease,
+                    "migration_id": uuid4().hex,
+                }
+            )
+        except (SessionError, ValueError) as error:
+            # No capacity, a closed session, or a version change: the next
+            # optimization round re-evaluates instead of retrying blindly.
+            logger.info("MemT prefetch of %s skipped: %s", session, error)
+            return False
+        finally:
+            await self.control(
+                {"action": "release", "session": session, "lease": lease}
+            )
+        return True
+
     async def _export(self, payload, session, state):
         arguments = {
             "file": (
@@ -494,6 +557,9 @@ class SessionService:
             raise SessionError("Retry the pending MemT migration with its original ID")
         state.migration = request
         try:
+            # The transfer's bytes and duration are accounted where it finished,
+            # on the scheduler that ran it; repeating the cost here would count
+            # every migration twice.
             result = await self._call(
                 state,
                 action,
@@ -585,13 +651,8 @@ class SessionService:
             state.active_query = request.rid
             state.active_internal = internal.rid
             state.cancelled_query = None
-            # Record query start (tokens read is the context being reused)
-            tokens_read = len(state.context_ids) if state.retain_kv else 0
-            registry.record_query(request.session, tokens_read=tokens_read)
-        elif request.operation == "commit":
-            # Record commit start
-            registry.record_commit(request.session, tokens_written=request.length or 0)
-
+        # Query and commit traffic is accounted by the scheduler that runs this
+        # prepare, in the process that also ranks sessions for eviction.
         try:
             await self._allocate_request(
                 state,
@@ -651,10 +712,6 @@ class SessionService:
                     ):
                         state.uncertain = True
                         raise SessionError("Missing authoritative output token IDs")
-                    
-                    # Record KV hit/miss
-                    if "kv" in observation:
-                        registry.record_kv_event(request.session, hit=observation["kv"].get("resident", False))
 
                     state.context_ids = state.pending_input + output
                     result["memt_kv"] = observation["kv"]

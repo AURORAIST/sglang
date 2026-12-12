@@ -33,8 +33,10 @@ def install_http(http_server, identity, *, dp_size):
         }
 
     async def get_stats():
-        from sglang.srt.memory.runtime.stats import registry
-        return registry.get_stats()
+        # The account lives in the scheduler processes; the tokenizer only
+        # aggregates their answers, so this is the same view the eviction
+        # policy ranks sessions with.
+        return await service.rank_stats()
 
     http_server.app.add_api_route("/memt/identity", get_identity, methods=["GET"])
     http_server.app.add_api_route("/memt/capabilities", capabilities, methods=["GET"])

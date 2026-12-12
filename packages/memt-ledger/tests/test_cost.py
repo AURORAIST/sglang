@@ -28,6 +28,26 @@ def test_evict_is_free():
     assert operation_cost(CostParams(), "lora", "evict", units=5) == 0.0
 
 
+def test_promote_costs_one_write_and_matrix_reads_are_free():
+    params = CostParams()
+    assert operation_cost(params, "matrix", "promote") == DEFAULT_WRITE_COST["matrix"]
+    assert (
+        operation_cost(params, "matrix", "promote", units=3)
+        == 3 * DEFAULT_WRITE_COST["matrix"]
+    )
+    # Published memory is resident, so a hit pays no context tax.
+    assert operation_cost(params, "matrix", "read") == 0.0
+    assert params.read_cost["matrix"] < params.read_cost["retrieval"]
+
+
+def test_promote_is_comparable_to_the_baseline_write():
+    params = CostParams()
+    saving = baseline_saving(params, "matrix", "promote", 1, "retrieval")
+    assert saving == pytest.approx(
+        params.write_cost["retrieval"] - params.write_cost["matrix"]
+    )
+
+
 def test_migrate_action_needs_migration_cost():
     with pytest.raises(ValueError, match="migration_cost"):
         operation_cost(CostParams(), "lora", "migrate")

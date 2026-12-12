@@ -27,9 +27,17 @@ from sglang.srt.memory.runtime.config import (
     host_capacity_bytes,
 )
 from sglang.srt.memory.runtime.kv import close_kv, kv_status, open_kv, reset_kv
+from sglang.srt.memory.runtime.metrics import observe_placement, observe_publish
 from sglang.srt.memory.runtime.snapshots import load_snapshot, save_snapshot
+from sglang.srt.memory.runtime.stats import accounting
 
 PREFIX = "memt-control-v1:"
+
+# Actions that change which sessions hold a GPU slot, so the placement gauges
+# are re-read after them.
+PLACEMENT_ACTIONS = frozenset(
+    {"create", "close", "publish", "evict", "restore", "ensure_gpu", "make_gpu_room"}
+)
 
 
 class ControlChannel:
@@ -123,15 +131,71 @@ class WorkerControl:
             if action != "close" or self.sessions.contains(session):
                 self.sessions.require(session, instance)
         result = getattr(self, handlers[action])(envelope)
-        if result is not None:
-            return result
-        if action == "close":
-            return {"status": "closed"}
-        session = envelope["session"]
-        return {
-            **self.sessions.status(session),
-            "memory_read": self.sessions.memory_read[session],
-        }
+        if result is None:
+            if action == "close":
+                result = {"status": "closed"}
+            else:
+                session = envelope["session"]
+                result = {
+                    **self.sessions.status(session),
+                    "memory_read": self.sessions.memory_read[session],
+                }
+        self._account(action, envelope)
+        return result
+
+    def _account(self, action, envelope):
+        """Write this rank's share of the account once the action completed.
+
+        The account lives here on purpose: this is the process that ranks
+        sessions for eviction, so a counter kept by the tokenizer would never be
+        read by the policy that needs it. Rejected calls raise before this runs,
+        so a refused publish or abort never enters the statistics.
+        """
+        stats = accounting(self.scheduler)
+        if stats is None:
+            return
+        session = envelope.get("session")
+        if not isinstance(session, str):
+            return
+        tenant = envelope.get("tenant_id")
+        stats.observe(session, tenant)
+        if action in ("begin", "publish", "abort"):
+            stats.record_transaction(session, action, tenant_id=tenant)
+            if action == "publish":
+                observe_publish()
+        elif action == "prepare":
+            self._account_request(stats, envelope, tenant)
+        if action in PLACEMENT_ACTIONS:
+            self._observe_placement()
+
+    def _account_request(self, stats, envelope, tenant):
+        request = MemoryRequest.from_rid(envelope["request_id"])
+        if request.operation == "commit":
+            stats.record_commit(
+                request.session,
+                tokens_written=request.length or 0,
+                tenant_id=tenant,
+            )
+            return
+        stats.record_query(request.session, tenant_id=tenant)
+        if request.session not in self.runtime.kv_sessions:
+            return
+        # A query that can continue from retained KV did not pay to re-read it.
+        try:
+            hit = bool(kv_status(self.scheduler, request.session)["resident"])
+        except SessionError:
+            # Accounting must never turn a completed prepare into a failure.
+            return
+        stats.record_kv_event(request.session, hit=hit, tenant_id=tenant)
+
+    def _observe_placement(self):
+        pool = self.sessions.pool
+        published = sum(
+            1 for session in pool.sessions if pool.published(session) is not None
+        )
+        residency = self.sessions.residency
+        host = residency.host if residency is not None else None
+        observe_placement(published, host.used_slots() if host is not None else 0)
 
     def _create(self, envelope):
         session = envelope["session"]

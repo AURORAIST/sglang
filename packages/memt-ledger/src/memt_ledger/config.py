@@ -17,9 +17,11 @@ from .events import TIER_NAMES
 DEFAULT_BASELINE_TIER = "retrieval"
 
 # Blast radius per tier: the fraction of other tenants' traffic a wrong write can
-# contaminate. Base is global; LoRA is tenant-scoped; KV and retrieval are local.
+# contaminate. Base is global; LoRA is tenant-scoped; KV, matrix and retrieval
+# are local.
 DEFAULT_BLAST_RADIUS = {
     "kv": 0.0,
+    "matrix": 0.0,
     "retrieval": 0.0,
     "lora": 0.25,
     "base": 1.0,

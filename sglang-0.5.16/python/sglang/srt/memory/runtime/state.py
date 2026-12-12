@@ -95,6 +95,22 @@ class StatePool:
     def free_slots(self) -> int:
         return len(self._free)
 
+    def snapshot(self) -> dict:
+        total = self.max_published + self.max_commits
+        allocated = self._allocated.values()
+        published_allocated = sum(1 for h in allocated if h.role == "published")
+        published_bound = len(self.sessions)
+        return {
+            "total_slots": total,
+            "free_slots": len(self._free),
+            "published_allocated": published_allocated,
+            "published_bound": published_bound,
+            "candidate_allocated": sum(1 for h in allocated if h.role == "candidate"),
+            "deferred_slots": published_allocated - published_bound,
+            "active_lease_refs": sum(self._leases.values()),
+            "preallocated_bytes": self.nbytes,
+        }
+
     def has_published_capacity(self):
         return (
             bool(self._free)
