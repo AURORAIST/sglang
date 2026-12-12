@@ -1,6 +1,7 @@
 """Fixed FP32 slots for published memory and transaction candidates."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from math import prod
 
 import torch
@@ -24,6 +25,16 @@ def state_bytes_per_session(layer_shapes: Mapping[int, tuple[int, ...]]) -> int:
     return sum(prod(shape) * torch.float32.itemsize for shape in layer_shapes.values())
 
 
+@dataclass(frozen=True)
+class SlotHandle:
+    pool: object
+    slot: int
+    generation: int
+    owner: str
+    role: str
+    transaction: str | None = None
+
+
 class StatePool:
     """Worker-local storage managed by the session controller."""
 
@@ -34,6 +45,7 @@ class StatePool:
         max_sessions_per_rank: int,
         max_inflight_commits_per_rank: int,
         device: torch.device | str,
+        max_gpu_published_slots: int | None = None,
     ):
         if any(
             type(size) is not int or size < 1
@@ -43,13 +55,30 @@ class StatePool:
         state_bytes_per_session(layer_shapes)
         self.max_sessions = max_sessions_per_rank
         self.max_commits = max_inflight_commits_per_rank
+        self.max_published = (
+            max_sessions_per_rank
+            if max_gpu_published_slots is None
+            else max_gpu_published_slots
+        )
+        if (
+            type(self.max_published) is not int
+            or not 1 <= self.max_published <= self.max_sessions
+        ):
+            raise ValueError("Invalid MemT GPU Published slot limit")
         # One published slot per session and one candidate slot per transaction.
-        count = self.max_sessions + self.max_commits
+        count = self.max_published + self.max_commits
         self.storage = {
             layer: torch.zeros((count, *shape), dtype=torch.float32, device=device)
             for layer, shape in layer_shapes.items()
         }
         self.sessions: dict[str, int] = {}
+        self.layer_shapes = {
+            layer: tuple(shape) for layer, shape in layer_shapes.items()
+        }
+        self._identity = object()
+        self._generations = [0] * count
+        self._allocated: dict[int, SlotHandle] = {}
+        self._leases: dict[SlotHandle, int] = {}
         self._free = list(reversed(range(count)))
 
     @property
@@ -62,35 +91,118 @@ class StatePool:
     def free_slots(self) -> int:
         return len(self._free)
 
-    def take_slot(self) -> int:
+    def allocate(self, owner, role, transaction=None):
+        if role not in {"published", "candidate"} or (role == "candidate") != (
+            transaction is not None
+        ):
+            raise ValueError("Invalid MemT slot role or transaction")
+        if (
+            role == "published"
+            and sum(value.role == "published" for value in self._allocated.values())
+            >= self.max_published
+        ):
+            raise CapacityError("No free MemT Published GPU slot")
         if not self._free:
             raise CapacityError("No free MemT state slot")
-        return self._free.pop()
+        slot = self._free.pop()
+        self._generations[slot] += 1
+        handle = SlotHandle(
+            self._identity, slot, self._generations[slot], owner, role, transaction
+        )
+        self._allocated[slot] = handle
+        return handle
 
-    def return_slot(self, slot: int) -> None:
+    def validate(self, handle, *, owner=None, role=None, transaction=None):
+        if (
+            self._allocated.get(handle.slot) != handle
+            or (owner is not None and handle.owner != owner)
+            or (role is not None and handle.role != role)
+            or (transaction is not None and handle.transaction != transaction)
+        ):
+            raise SessionError("Stale or mismatched MemT state slot")
+        return handle.slot
+
+    def published(self, session):
+        slot = self.sessions.get(session)
+        if slot is None:
+            return None
+        handle = self._allocated[slot]
+        self.validate(handle, owner=session, role="published")
+        return handle
+
+    def pin(self, handle):
+        self.validate(handle)
+        self._leases[handle] = self._leases.get(handle, 0) + 1
+
+    def unpin(self, handle):
+        count = self._leases[handle]
+        if count == 1:
+            del self._leases[handle]
+        else:
+            self._leases[handle] = count - 1
+
+    def require_idle(self, handle):
+        self.validate(handle)
+        if self._leases.get(handle):
+            raise SessionError("MemT state slot still has a request lease")
+
+    def return_slot(self, handle):
+        self.require_idle(handle)
         for tensor in self.storage.values():
-            tensor[slot].zero_()
-        self._free.append(slot)
+            tensor[handle.slot].zero_()
+        device = next(iter(self.storage.values())).device
+        if device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
+        del self._allocated[handle.slot]
+        self._free.append(handle.slot)
+
+    def bind_published(self, session, handle, *, previous=None):
+        self.validate(handle, owner=session, role="published")
+        if self.published(session) != previous:
+            raise SessionError("Published MemT state changed before binding")
+        self.sessions[session] = handle.slot
+
+    def unbind_published(self, session, handle):
+        if self.published(session) != handle:
+            raise SessionError("Published MemT state changed before detaching")
+        self.require_idle(handle)
+        del self.sessions[session]
+
+    def promote(self, session, old, candidate, transaction):
+        if self.published(session) != old:
+            raise SessionError("Published MemT state changed before publish")
+        self.validate(
+            candidate, owner=session, role="candidate", transaction=transaction
+        )
+        self.require_idle(old)
+        self.require_idle(candidate)
+        promoted = SlotHandle(
+            self._identity, candidate.slot, candidate.generation, session, "published"
+        )
+        self._allocated[candidate.slot] = promoted
+        self.sessions[session] = candidate.slot
+        return promoted
 
     def ensure(self, session: str, *, source: str | None = None) -> None:
         if session in self.sessions:
             raise SessionError("Session already exists")
         if len(self.sessions) >= self.max_sessions:
             raise CapacityError("MemT session capacity exhausted")
-        if source is not None and source not in self.sessions:
-            raise SessionError("Source session does not exist")
-        slot = self.take_slot()
+        source_handle = self.published(source) if source is not None else None
+        if source is not None and source_handle is None:
+            raise SessionError("Source GPU state does not exist")
+        handle = self.allocate(session, "published")
         try:
-            if source is not None:
+            if source_handle is not None:
                 for tensor in self.storage.values():
-                    tensor[slot].copy_(tensor[self.sessions[source]])
+                    tensor[handle.slot].copy_(tensor[source_handle.slot])
         except BaseException:
-            self.return_slot(slot)
+            self.return_slot(handle)
             raise
-        self.sessions[session] = slot
+        self.bind_published(session, handle)
 
     def release(self, session: str) -> None:
-        slot = self.sessions.get(session)
-        if slot is not None:
-            self.return_slot(slot)
+        handle = self.published(session)
+        if handle is not None:
+            self.return_slot(handle)
             del self.sessions[session]

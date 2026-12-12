@@ -92,7 +92,9 @@ def audit_state(scheduler: Any) -> dict:
             "unknown_tokens": None if attributable is None else in_use - attributable,
         }
 
-    mamba = getattr(getattr(scheduler, "req_to_token_pool", None), "mamba_allocator", None)
+    mamba = getattr(
+        getattr(scheduler, "req_to_token_pool", None), "mamba_allocator", None
+    )
     if mamba is not None:
         total = getattr(mamba, "size", None)
         available = mamba.available_size()
@@ -160,6 +162,8 @@ def _req_mamba_slots(scheduler: Any) -> int:
 def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
     """Answer a memory control message addressed to this DP rank."""
     from sglang.srt.managers.io_struct import GetInternalStateReqOutput
+    from sglang.srt.memory.protocol import UnknownSessionError
+    from sglang.srt.memory.runtime.config import MIGRATION_ACTIONS
 
     rid = recv_req.rid or ""
     rank = scheduler.ps.dp_rank or 0
@@ -178,10 +182,15 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
             try:
                 result["result"] = _run_audit(scheduler, envelope)
             except Exception as error:
-                result.update(ok=False, error=str(error), error_type=type(error).__name__)
+                result.update(
+                    ok=False, error=str(error), error_type=type(error).__name__
+                )
         else:
             _run_control(scheduler, envelope, result)
-        if scheduler.ps.attn_tp_size > 1:
+        if (
+            scheduler.ps.attn_tp_size > 1
+            and envelope.get("action") not in MIGRATION_ACTIONS
+        ):
             values: list[dict] = [{} for _ in range(scheduler.ps.attn_tp_size)]
             import torch
 
@@ -189,6 +198,38 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                 values, result, group=scheduler.attn_tp_cpu_group
             )
             result = next((value for value in values if not value["ok"]), result)
+            if (
+                envelope.get("action") == "prepare"
+                and isinstance(envelope.get("request_id"), str)
+                and not result["ok"]
+            ):
+                # A rank can fail prepare (e.g. allocation error) after its peers
+                # have installed leases. No request will be forwarded in that case.
+                retired = True
+                try:
+                    execute_control(
+                        scheduler,
+                        {
+                            "action": "fence",
+                            "session": envelope["session"],
+                            "request_id": envelope["request_id"],
+                            "instance": envelope.get("instance"),
+                        },
+                    )
+                except UnknownSessionError:
+                    pass
+                except (ValueError, RuntimeError, OSError):
+                    retired = False
+                retire_votes = [None] * scheduler.ps.attn_tp_size
+                torch.distributed.all_gather_object(
+                    retire_votes, retired, group=scheduler.attn_tp_cpu_group
+                )
+                if not all(retire_votes):
+                    result = {
+                        **result,
+                        "error": "MemT TP request retirement is incomplete",
+                        "error_type": "MigrationPending",
+                    }
     return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
 
@@ -249,7 +290,10 @@ def _fence_session_requests(scheduler: Any, session: str) -> list:
     from sglang.srt.managers.io_struct import AbortReq
 
     batches = (
-        [getattr(scheduler, "running_batch", None), getattr(scheduler, "last_batch", None)]
+        [
+            getattr(scheduler, "running_batch", None),
+            getattr(scheduler, "last_batch", None),
+        ]
         if getattr(scheduler.ps, "pp_size", 1) == 1
         else [*scheduler.running_mbs, *scheduler.mbs]
     )
@@ -292,11 +336,9 @@ def _fence_session_requests(scheduler: Any, session: str) -> list:
 
 
 def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
-    from sglang.srt.memory.protocol import SessionError
-
     try:
         result["result"] = execute_control(scheduler, envelope)
-    except (ValueError, SessionError, OSError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
         result.update(ok=False, error=str(error), error_type=type(error).__name__)
 
 
@@ -308,29 +350,44 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
     retire state the previous forward was still writing, so it must not run
     concurrently with one.
     """
+    from sglang.srt.memory.runtime.config import MIGRATION_ACTIONS
     from sglang.srt.memory.runtime.control import worker_control
 
     memory = getattr(scheduler, "memory", None)
-    if memory is not None:
-        memory.before_control(envelope)
     stream = getattr(scheduler, "forward_stream", None)
-    context = nullcontext()
-    if stream is not None:
-        import torch
-
-        stream.synchronize()
-        context = torch.cuda.stream(stream)
+    action = envelope.get("action")
+    migration = action in MIGRATION_ACTIONS
     ok = False
     result: Any = None
+    if memory is not None:
+        memory.before_control(envelope)
     try:
+        context = nullcontext()
+        if stream is not None:
+            import torch
+
+            # Migration synchronizes as part of its TP phase vote. A rank may not
+            # fail outside the vote while its peers are inside that collective.
+            if not migration and action != "fence":
+                stream.synchronize()
+            context = torch.cuda.stream(stream)
         with context:
-            result = worker_control(scheduler, envelope)
+            try:
+                result = worker_control(scheduler, envelope)
+            finally:
+                if stream is not None and not migration:
+                    stream.synchronize()
         ok = True
     finally:
-        if stream is not None:
-            stream.synchronize()
         if memory is not None:
             memory.after_control(envelope, ok)
+    if ok and action == "publish":
+        try:
+            with context:
+                worker = scheduler.tp_worker.model_runner.model.memt_runtime
+                worker.worker_sessions.release_deferred(envelope["session"])
+        except (AttributeError, RuntimeError) as error:
+            logger.warning("Deferred MemT Slot cleanup after publish: %s", error)
     if ok and memory is not None and envelope.get("action") == "publish":
         # The barrier needs the version this rank reached, so the other ranks
         # can be required to reach the same one instead of "at least one".
@@ -421,7 +478,9 @@ def _barrier_publish(manager: Any, rid: str, message: Any, channel: Any) -> None
     after every rank reports the published version.
     """
     envelope = json.loads(rid[len(control_prefix()) :])
-    target = int((message.internal_state.get("result") or {}).get("published_version") or 0)
+    target = int(
+        (message.internal_state.get("result") or {}).get("published_version") or 0
+    )
     dp_size = int(getattr(manager.server_args, "dp_size", 1) or 1)
     try:
         loop = asyncio.get_running_loop()
@@ -583,7 +642,9 @@ def _install_audit_route(app: Any, manager: Any, dp_size: int) -> None:
             session = request.query_params.get("session")
             if not session:
                 raise HTTPException(status_code=400, detail="session is required")
-            states = [await call_rank(manager, rank, "audit") for rank in range(dp_size)]
+            states = [
+                await call_rank(manager, rank, "audit") for rank in range(dp_size)
+            ]
             owner = next(
                 (state for state in states if session in state["sessions"]["attached"]),
                 None,

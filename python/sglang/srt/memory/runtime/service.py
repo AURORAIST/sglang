@@ -25,6 +25,7 @@ from sglang.srt.memory.runtime.config import (
     RETIRE_POLL_SECONDS,
     RETIRE_TIMEOUT_SECONDS,
     RuntimeConfig,
+    host_capacity_bytes,
 )
 
 
@@ -43,6 +44,10 @@ class Session:
     active_internal: str | None = None
     last_query: str | None = None
     cancelled_query: str | None = None
+    restore_task: asyncio.Task | None = None
+    migration: tuple[str, str, int | None] | None = None
+    instance: str = field(default_factory=lambda: uuid4().hex)
+    gpu_ready: bool = False
 
 
 class SessionService:
@@ -58,6 +63,7 @@ class SessionService:
         config = RuntimeConfig.from_hf_config(identity)
         self.channel = channel
         self.dp_size = dp_size
+        self.host_residency = host_capacity_bytes() > 0
         self.max_sessions = config.max_sessions_per_rank
         self.max_prefill_tokens = identity["max_prefill_tokens"]
         self.chunk_tokens = identity["chunk_tokens"]
@@ -77,6 +83,7 @@ class SessionService:
             "max_prefill_tokens": self.max_prefill_tokens,
             "snapshot_identity": self.snapshot_identity,
             "memory_encoding": self.memory_encoding,
+            "host_residency": self.host_residency,
         }
 
     def _check_epoch(self, epoch):
@@ -86,13 +93,16 @@ class SessionService:
     async def _call(self, state, action, session, **payload):
         try:
             return await self.channel().call(
-                state.rank, action, session=session, **payload
+                state.rank, action, session=session, instance=state.instance, **payload
             )
         except BaseException as error:
             # A correlated negative reply is known. Transport loss/cancellation
             # leaves only this session uncertain until a new fence is acknowledged.
             if not isinstance(error, (ValueError, SessionError)):
                 state.uncertain = True
+                state.gpu_ready = False
+            if isinstance(error, SessionError) and str(error) == "restore_required":
+                state.gpu_ready = False
             raise
 
     def _state(self, session):
@@ -102,11 +112,11 @@ class SessionService:
             raise UnknownSessionError("Unknown session; create_session first")
         return self.sessions[session]
 
-    def _owned(self, session, token, *, recovery=False):
+    def _owned(self, session, token, *, recovery=False, join_restore=False):
         state = self._state(session)
         if not token or token != state.token:
             raise SessionError("A valid session lease is required")
-        if state.busy:
+        if state.busy and not (join_restore and state.restore_task is not None):
             raise SessionError("Session has an active operation")
         if not recovery and (state.uncertain or self.clock() >= state.expires):
             raise SessionError(
@@ -116,6 +126,8 @@ class SessionService:
 
     async def _recover(self, state, session):
         try:
+            if state.migration is not None:
+                await self._migrate(state, session, *state.migration)
             result = await self._call(state, "fence", session)
         except UnknownSessionError:
             # Only this error proves the worker holds no such session, so the
@@ -171,6 +183,8 @@ class SessionService:
                 | "import"
                 | "memory_read"
                 | "recover"
+                | "evict"
+                | "restore"
             ):
                 state = self._state(session)
             case _:
@@ -185,7 +199,8 @@ class SessionService:
         state = self._owned(
             session,
             payload.get("lease"),
-            recovery=action in {"recover", "status", "release", "close"},
+            recovery=action in {"recover", "status", "release", "close"}
+            or (action in {"evict", "restore"} and state.migration is not None),
         )
         state.busy = True
         try:
@@ -196,6 +211,19 @@ class SessionService:
                     return await self._release(session, state)
                 case "recover":
                     return await self._recover_control(session, state, ttl)
+                case "evict" | "restore":
+                    if state.migration is not None and "migration_id" not in payload:
+                        pending_action, migration_id, expected = state.migration
+                        if action != pending_action:
+                            raise SessionError(
+                                "Recover the pending MemT migration first"
+                            )
+                    else:
+                        migration_id = payload.get("migration_id", uuid4().hex)
+                        expected = payload.get("expected_version")
+                    return await self._migrate(
+                        state, session, action, migration_id, expected
+                    )
                 case "begin":
                     return await self._begin(payload, session, state)
                 case "publish":
@@ -388,6 +416,10 @@ class SessionService:
         return await self._call(state, "status", session)
 
     async def _reset(self, session, state):
+        if self.host_residency:
+            status = await self._status(session, state)
+            if status.get("residency") == "dram_resident":
+                raise SessionError("restore_required")
         self._clear_context(state)
         return await self._call(state, "reset", session)
 
@@ -402,9 +434,11 @@ class SessionService:
 
     async def _export(self, payload, session, state):
         arguments = {
-            "file": uuid4().hex + ".safetensors"
-            if payload.get("file") is None
-            else payload["file"],
+            "file": (
+                uuid4().hex + ".safetensors"
+                if payload.get("file") is None
+                else payload["file"]
+            ),
             "encoding": payload.get("encoding"),
         }
         if payload.get("transaction") is not None:
@@ -432,10 +466,48 @@ class SessionService:
         state.memory_read = enabled
         return result
 
+    async def _migrate(self, state, session, action, migration_id, expected=None):
+        self._string_arguments(migration_id=migration_id)
+        if expected is not None and (type(expected) is not int or expected < 0):
+            raise ValueError("expected_version must be a nonnegative integer")
+        request = (action, migration_id, expected)
+        if state.migration is not None and state.migration != request:
+            raise SessionError("Retry the pending MemT migration with its original ID")
+        state.migration = request
+        state.gpu_ready = False
+        try:
+            result = await self._call(
+                state,
+                action,
+                session,
+                migration_id=migration_id,
+                expected_version=expected,
+            )
+        except (SessionError, ValueError):
+            state.migration = None
+            raise
+        state.migration = None
+        state.uncertain = False
+        return result
+
+    async def _ensure_gpu(self, session, state):
+        try:
+            result = await self._migrate(state, session, "ensure_gpu", uuid4().hex)
+            state.gpu_ready = result["residency"] == "gpu_resident"
+        finally:
+            state.restore_task = None
+            state.busy = False
+
     async def prepare(self, payload):
         self._check_epoch(payload.get("memt_epoch"))
         request = validate_payload(payload, max_prefill_tokens=self.max_prefill_tokens)
-        state = self._owned(request.session, payload.get("memt_lease"))
+        token = payload.get("memt_lease")
+        automatic_restore = (
+            self.host_residency
+            and request.operation == "query"
+            and (not self._state(request.session).gpu_ready)
+        )
+        state = self._owned(request.session, token, join_restore=automatic_restore)
         if payload.get("session_params") and not state.retain_kv:
             raise SessionError("Session was not created with retain_kv")
         ids = payload["input_ids"]
@@ -445,6 +517,18 @@ class SessionService:
                 raise SessionError(
                     "KV continuation requires the exact acknowledged token prefix"
                 )
+        if automatic_restore:
+            if state.restore_task is None:
+                state.busy = True
+                state.restore_task = asyncio.create_task(
+                    self._ensure_gpu(request.session, state)
+                )
+                state.restore_task.add_done_callback(
+                    lambda task: None if task.cancelled() else task.exception()
+                )
+            await asyncio.shield(state.restore_task)
+            if self._owned(request.session, token) is not state:
+                raise SessionError("MemT session changed during recovery")
         state.busy = True
         # Never let reused public RIDs authorize an old, still-retiring request.
         internal = MemoryRequest(
@@ -463,6 +547,7 @@ class SessionService:
                 transaction=payload.get("memt_transaction"),
                 receipt=request.nonce,
             )
+            state.gpu_ready = True
         except BaseException:
             state.busy = False
             state.active_query = state.active_internal = None

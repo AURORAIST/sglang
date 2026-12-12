@@ -67,7 +67,13 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         raise RuntimeError("Memory model already owns a runtime before pool allocation")
 
     # Read-only reuse of MemT's measurement and budget helpers.
-    from sglang.srt.memory.runtime.config import RuntimeConfig
+    import torch
+
+    from sglang.srt.memory.runtime.config import (
+        RuntimeConfig,
+        gpu_published_slots,
+        host_capacity_bytes,
+    )
     from sglang.srt.memory.runtime.executor import MemoryRuntime
     from sglang.srt.memory.runtime.features import commit_chunk_policy
     from sglang.srt.memory.runtime.hooks import (
@@ -76,12 +82,22 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         calculate_budget,
     )
     from sglang.srt.memory.runtime.state import StatePool, state_bytes_per_session
-    import torch
 
-    config = RuntimeConfig.from_hf_config(getattr(runner.model_config, "hf_config", None))
+    config = RuntimeConfig.from_hf_config(
+        getattr(runner.model_config, "hf_config", None)
+    )
     session_bytes = state_bytes_per_session(shapes)
     fraction = runner.server_args.mem_fraction_static
-    layout = (tuple(sorted(shapes.items())), config, fraction, commit_chunk_policy())
+    gpu_slots = gpu_published_slots(config.max_sessions_per_rank)
+    host_bytes = host_capacity_bytes()
+    layout = (
+        tuple(sorted(shapes.items())),
+        config,
+        fraction,
+        commit_chunk_policy(),
+        gpu_slots,
+        host_bytes,
+    )
     _check_rank_layout(layout)
 
     free_before = _measure_free_gib(runner)
@@ -91,11 +107,12 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         mem_fraction_static=fraction,
         session_bytes=session_bytes,
         config=config,
+        gpu_slots=gpu_slots,
     )
     if budget.remaining_bytes <= 0:
         raise MemoryError(
             f"Memory state needs {budget.pool_bytes} bytes and leaves no KV budget; "
-            f"max_sessions_per_rank must be <= {budget.max_sessions} with "
+            f"Published GPU slots must be <= {budget.max_sessions} with "
             f"max_inflight_commits_per_rank={config.max_inflight_commits_per_rank}. "
             "This bound still excludes native recurrent-state reservation and min_kv_tokens."
         )
@@ -110,8 +127,16 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         max_sessions_per_rank=config.max_sessions_per_rank,
         max_inflight_commits_per_rank=config.max_inflight_commits_per_rank,
         device=device,
+        max_gpu_published_slots=gpu_slots,
     )
-    host = MemoryHost(MemoryRuntime(pool))
+    runtime = MemoryRuntime(pool)
+    if host_bytes:
+        from sglang.srt.memory.runtime.residency import ResidencyManager
+
+        runtime.worker_sessions.residency = ResidencyManager(
+            runtime.worker_sessions, host_bytes
+        )
+    host = MemoryHost(runtime)
     model.memt_runtime = host
 
     allocation = MemoryAllocation(host, config, session_bytes, budget.pool_bytes)

@@ -7,6 +7,7 @@ retain native handling. There is no new pickle message, socket or global flush.
 import asyncio
 import json
 import os
+import re
 from uuid import uuid4
 
 from sglang.srt.memory.protocol import (
@@ -16,7 +17,11 @@ from sglang.srt.memory.protocol import (
     UnknownSessionError,
     validate_boolean,
 )
-from sglang.srt.memory.runtime.config import control_timeout_seconds
+from sglang.srt.memory.runtime.config import (
+    MIGRATION_ACTIONS,
+    control_timeout_seconds,
+    host_capacity_bytes,
+)
 from sglang.srt.memory.runtime.kv import close_kv, kv_status, open_kv, reset_kv
 from sglang.srt.memory.runtime.snapshots import load_snapshot, save_snapshot
 
@@ -53,6 +58,7 @@ class ControlChannel:
                     "ValueError": ValueError,
                     "CapacityError": CapacityError,
                     "UnknownSessionError": UnknownSessionError,
+                    "MigrationPending": TimeoutError,
                 }.get(result.get("error_type"), SessionError)
                 raise error_type(result["error"])
             return result["result"]
@@ -87,10 +93,18 @@ class WorkerControl:
             "close": "_close",
             "export": "_export",
             "import": "_import",
+            "evict": "_migrate",
+            "restore": "_migrate",
+            "ensure_gpu": "_migrate",
         }
         action = envelope["action"]
         if action not in handlers:
             raise ValueError("Unknown MemT control action")
+        instance = envelope.get("instance")
+        if instance is not None and action not in MIGRATION_ACTIONS | {"create"}:
+            session = envelope["session"]
+            if action != "close" or self.sessions.contains(session):
+                self.sessions.require(session, instance)
         result = getattr(self, handlers[action])(envelope)
         if result is not None:
             return result
@@ -108,6 +122,7 @@ class WorkerControl:
             session,
             envelope.get("source"),
             memory_read=envelope.get("memory_read", True),
+            instance=envelope.get("instance"),
         )
         if envelope.get("retain_kv"):
             try:
@@ -128,23 +143,82 @@ class WorkerControl:
             receipt=envelope.get("receipt"),
         )
 
-    def _fence(self, envelope):
-        session = envelope["session"]
-        from sglang.srt.managers.io_struct import AbortReq
+    def _retire(self, session, rid=None):
+        ids = self.sessions.fence(session, rid)
+        stream = getattr(self.scheduler, "forward_stream", None)
+        if stream is not None and ids:
+            stream.synchronize()
+        abort = getattr(self.scheduler, "abort_request", None)
+        if abort is not None and ids:
+            from sglang.srt.managers.io_struct import AbortReq
 
-        rid = envelope.get("request_id")
-        ids = [
-            key
-            for key, record in self.sessions.requests.items()
-            if record.request.session == session and (rid is None or key == rid)
-        ]
-        self.sessions.fence(session, rid)
-        for key in ids:
-            self.scheduler.abort_request(AbortReq(rid=key))
+            for key in ids:
+                abort(AbortReq(rid=key))
+        if stream is not None and ids:
+            stream.synchronize()
+        self.sessions.finalize_release(ids)
+
+    def _fence(self, envelope):
+        self.sessions.require(envelope["session"])
+        self._retire(envelope["session"], envelope.get("request_id"))
+
+    def _migrate(self, envelope):
+        migration_id = envelope.get("migration_id")
+        version = envelope.get("expected_version")
+        if not isinstance(migration_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,128}", migration_id
+        ):
+            raise ValueError("Invalid MemT migration_id")
+        if version is not None and (type(version) is not int or version < 0):
+            raise ValueError("expected_version must be a nonnegative integer")
+        capacity = host_capacity_bytes()
+        if capacity == 0:
+            raise CapacityError("MemT Host state pool is disabled")
+        if self.sessions.residency is None:
+            from sglang.srt.memory.runtime.residency import ResidencyManager
+
+            self.sessions.residency = ResidencyManager(self.sessions, capacity)
+        return self._run_migration(envelope, migration_id, version)
+
+    def _run_migration(self, envelope, migration_id, version):
+        from sglang.srt.memory.runtime.residency import MigrationPending
+
+        session = envelope["session"]
+        residency = self.sessions.residency
+        memory = getattr(self.scheduler, "memory", None)
+
+        def close():
+            self._close(envelope)
+            if memory is not None:
+                memory.close(session, native_released=True)
+
+        def finish_close():
+            if residency.finish_deferred_close(self.scheduler, session, close):
+                raise UnknownSessionError("MemT session closed during migration")
+
+        try:
+            result = residency.migrate(
+                self.scheduler,
+                session,
+                envelope["action"],
+                migration_id,
+                version,
+                instance=envelope.get("instance"),
+            )
+        except MigrationPending:
+            raise
+        except (SessionError, ValueError):
+            finish_close()
+            raise
+        finish_close()
+        return result
 
     def _publish(self, envelope):
         session = envelope["session"]
         memory_read = envelope.get("memory_read")
+        self.sessions.require_gpu_access(session)
+        if self.sessions.has_active_request(session):
+            raise SessionError("Fence completed requests before publishing")
         if session in self.runtime.kv_sessions:
             self.sessions.transaction(session, envelope["transaction"])
             reset_kv(self.scheduler, session)
@@ -154,6 +228,8 @@ class WorkerControl:
 
     def _abort(self, envelope):
         session = envelope["session"]
+        self.sessions.transaction(session, envelope["transaction"])
+        self._retire(session)
         self.sessions.abort(session, envelope["transaction"])
 
     def _status(self, envelope):
@@ -163,6 +239,19 @@ class WorkerControl:
             **self.sessions.status(session),
             "memory_read": self.sessions.memory_read[session],
         }
+        if self.sessions.residency is not None:
+            result["residency"] = self.sessions.residency.state(session)
+            operation = self.sessions.residency.active.get(session)
+            if operation is not None:
+                result["migration_id"] = operation.id
+        else:
+            result["residency"] = (
+                "gpu_resident"
+                if self.sessions.pool.published(session)
+                else "unallocated"
+            )
+        memory = getattr(self.scheduler, "memory", None)
+        result["published_version"] = memory.published.get(session, 0) if memory else 0
         actual = getattr(self.scheduler, "max_total_num_tokens", None)
         if actual is not None:
             allocator = self.scheduler.token_to_kv_pool_allocator
@@ -178,6 +267,8 @@ class WorkerControl:
     def _memory_read(self, envelope):
         session = envelope["session"]
         self.sessions.require(session)
+        if self.sessions.residency is not None:
+            self.sessions.residency.require_available(session)
         enabled = envelope["enabled"]
         if session in self.sessions.transactions or self.sessions.has_active_request(
             session
@@ -190,18 +281,31 @@ class WorkerControl:
 
     def _kv_reset(self, envelope):
         session = envelope["session"]
+        if self.sessions.residency is not None:
+            self.sessions.residency.require_available(session)
         if session not in self.runtime.kv_sessions:
             raise SessionError("Session does not retain native KV")
         reset_kv(self.scheduler, session)
 
     def _reset(self, envelope):
         session = envelope["session"]
+        self.sessions.require_gpu_access(session)
+        self._retire(session)
         if session in self.runtime.kv_sessions:
             reset_kv(self.scheduler, session)
         self.sessions.reset(session)
 
     def _close(self, envelope):
         session = envelope["session"]
+        residency = self.sessions.residency
+        if residency is not None:
+            memory = getattr(self.scheduler, "memory", None)
+            if session in residency.active and (
+                memory is not None and session in memory._closing
+            ):
+                residency.pending_close.add(session)
+            residency.require_available(session)
+        self._retire(session)
         if session in self.runtime.kv_sessions:
             close_kv(self.scheduler, session)
             # The native close callback may already have removed this entry.
@@ -210,7 +314,7 @@ class WorkerControl:
 
     def _snapshot_slot(self, envelope, *, require_transaction):
         session = envelope["session"]
-        self.sessions.require(session)
+        self.sessions.require_gpu_access(session)
         transaction = envelope.get("transaction")
         if transaction is not None:
             slot = self.sessions.transaction(session, transaction).slot
@@ -218,7 +322,8 @@ class WorkerControl:
             raise SessionError("Import or pending writes require a transaction")
         else:
             # An empty session exports metadata only, even before its first query.
-            slot = self.sessions.pool.sessions.get(session)
+            handle = self.sessions.pool.published(session)
+            slot = handle.slot if handle is not None else None
         if self.sessions.has_active_request(session):
             raise SessionError("Snapshot requires no active request")
         return slot

@@ -30,6 +30,7 @@ def calculate_budget(
     mem_fraction_static: float,
     session_bytes: int,
     config: RuntimeConfig,
+    gpu_slots: int | None = None,
 ) -> PoolBudget:
     """Apply SGLang's eager budget; the session bound does not guarantee min KV."""
     # mem_cache/kv_cache_configurator.py:1527-1548,1570: inputs are GiB.
@@ -43,7 +44,8 @@ def calculate_budget(
     private_slots = (
         config.max_inflight_commits_per_rank * candidate_slots_per_transaction()
     )
-    pool_bytes = (config.max_sessions_per_rank + private_slots) * session_bytes
+    published = config.max_sessions_per_rank if gpu_slots is None else gpu_slots
+    pool_bytes = (published + private_slots) * session_bytes
     # Leave at least one byte for KV; equality is insufficient. This is an upper
     # bound before native GDN reservation, allocator rounding and min_kv_tokens.
     max_sessions = max(

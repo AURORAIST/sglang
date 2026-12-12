@@ -130,14 +130,17 @@ class SessionMemory:
         except Exception as error:
             logger.warning("Memory session close failed for %s: %s", session_id, error)
         else:
-            self.pending_commit.discard(session_id)
-            self.publishing.discard(session_id)
-            self.versions.pop(session_id, None)
-            self.published.pop(session_id, None)
-            self.invalidation_pending.discard(session_id)
-            self._stamp_version(session_id, None)
+            self._forget_session(session_id)
         finally:
             self._closing.discard(session_id)
+
+    def _forget_session(self, session_id):
+        self.pending_commit.discard(session_id)
+        self.publishing.discard(session_id)
+        self.versions.pop(session_id, None)
+        self.published.pop(session_id, None)
+        self.invalidation_pending.discard(session_id)
+        self._stamp_version(session_id, None)
 
     def on_native_closed(self, session_id: str) -> None:
         """Hook for ``SessionController`` once native KV is fully released."""
@@ -221,6 +224,8 @@ class SessionMemory:
             return
         if action in NATIVE_RESET_ACTIONS:
             self._native_reset.discard(session)
+        if action == "close" and ok and session not in self._closing:
+            self._forget_session(session)
         if action == "publish":
             self.publishing.discard(session)
             if ok:

@@ -1,0 +1,197 @@
+"""Admission coalescing and a two-rank migration using the Gloo CPU group."""
+
+import asyncio
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier, local
+from types import SimpleNamespace
+
+import pytest
+
+from sglang.srt.memory.protocol import SessionError
+from sglang.srt.memory.runtime.service import Session, SessionService
+
+
+def test_concurrent_cold_query_coalesces_restore(monkeypatch):
+    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "64")
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        actions = []
+
+        class Channel:
+            async def call(self, rank, action, **payload):
+                actions.append(action)
+                if action == "ensure_gpu":
+                    started.set()
+                    await release.wait()
+                return {"residency": "gpu_resident"}
+
+        service = SessionService(
+            Channel,
+            {
+                "max_prefill_tokens": 8,
+                "chunk_tokens": 1,
+                "memt_runtime": {
+                    "max_sessions_per_rank": 2,
+                    "max_inflight_commits_per_rank": 1,
+                    "min_kv_tokens": 1,
+                },
+            },
+            dp_size=1,
+            clock=lambda: 0,
+        )
+        service.sessions["s1"] = Session(0, token="lease", expires=30)
+
+        def query(nonce):
+            return service.prepare(
+                {
+                    "rid": f"memt|s1|query|{nonce}",
+                    "memt_lease": "lease",
+                    "input_ids": [1],
+                    "sampling_params": {"max_new_tokens": 1},
+                }
+            )
+
+        first = asyncio.create_task(query("first"))
+        await started.wait()
+        second = asyncio.create_task(query("second"))
+        third = asyncio.create_task(query("third"))
+        await asyncio.sleep(0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        results = await asyncio.gather(second, third, return_exceptions=True)
+        assert actions == ["ensure_gpu", "prepare"]
+        assert sum(isinstance(result, SessionError) for result in results) == 1
+        assert sum(isinstance(result, tuple) for result in results) == 1
+
+    asyncio.run(scenario())
+
+
+def _gloo_migration(rank, rendezvous):
+    import torch
+
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        _tp_migration(rank, torch.distributed.group.WORLD)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _tp_migration(rank, group):
+    import torch
+
+    from sglang.srt.memory.runtime.residency import MigrationPending, ResidencyManager
+    from sglang.srt.memory.runtime.state import StatePool
+    from sglang.srt.memory.runtime.transfer import TransferError
+    from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
+
+    pool = StatePool(
+        {2: (3,)},
+        max_sessions_per_rank=1,
+        max_inflight_commits_per_rank=1,
+        device="cpu",
+    )
+    sessions = WorkerSessions(pool)
+    residency = ResidencyManager(sessions, 64)
+    sessions.residency = residency
+    scheduler = SimpleNamespace(
+        ps=SimpleNamespace(attn_tp_size=2),
+        attn_tp_cpu_group=group,
+    )
+    sessions.create("s1")
+    pool.ensure("s1")
+    original = pool.published("s1")
+    pool.storage[2][original.slot].fill_(rank + 1)
+    copy = residency.transfer.copy_gpu_to_host
+
+    def fail_copy(*args):
+        raise TransferError("rank copy failed", settled=True)
+
+    if rank == 1:
+        residency.transfer.copy_gpu_to_host = fail_copy
+    with pytest.raises(SessionError, match="rank copy failed"):
+        residency.migrate(scheduler, "s1", "evict", "failed")
+    assert pool.published("s1") == original
+    assert residency.host.used_slots() == 0
+    assert not residency.active
+    residency.transfer.copy_gpu_to_host = copy
+
+    commit = residency._commit
+
+    def fail_commit(*args):
+        raise SessionError("rank commit failed")
+
+    if rank == 1:
+        residency._commit = fail_commit
+    with pytest.raises(MigrationPending, match="rank commit failed"):
+        residency.migrate(scheduler, "s1", "evict", "out")
+    assert pool.free_slots == 1
+    with pytest.raises(MigrationPending):
+        sessions.prepare("memt|s1|query|gated")
+    residency._commit = commit
+    assert (
+        residency.migrate(scheduler, "s1", "evict", "out")["residency"]
+        == "dram_resident"
+    )
+    assert pool.free_slots == 2
+    assert (
+        residency.migrate(scheduler, "s1", "restore", "in")["residency"]
+        == "gpu_resident"
+    )
+    handle = pool.published("s1")
+    assert torch.equal(pool.storage[2][handle.slot], torch.full((3,), rank + 1.0))
+    assert residency.host.used_slots() == 0
+
+
+def test_two_rank_protocol_with_in_process_transport(monkeypatch):
+    torch = pytest.importorskip("torch")
+    rank = local()
+    barrier = Barrier(2, timeout=5)
+    messages = [None, None]
+
+    def gather(values, message, group):
+        messages[rank.value] = message
+        barrier.wait()
+        values[:] = messages
+        barrier.wait()
+
+    def run(index):
+        rank.value = index
+        _tp_migration(index, None)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(run, index) for index in (0, 1)]
+        for future in futures:
+            future.result(timeout=15)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("MEMT_TEST_GLOO") != "1",
+    reason="opt-in integration test requires local TCP sockets and Linux fork",
+)
+def test_two_rank_transfer_failure_and_commit_replay(tmp_path):
+    torch = pytest.importorskip("torch")
+    if (
+        not torch.distributed.is_available()
+        or not torch.distributed.is_gloo_available()
+    ):
+        pytest.skip("requires the CPU Gloo process group")
+    torch.multiprocessing.start_processes(
+        _gloo_migration,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        start_method="fork",
+    )

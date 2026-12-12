@@ -68,3 +68,22 @@ class RuntimeConfig:
                 f"missing={sorted(missing)}, unknown={sorted(unknown, key=str)}"
             )
         return cls(**value)
+
+
+MIGRATION_ACTIONS = frozenset({"evict", "restore", "ensure_gpu"})
+
+
+def host_capacity_bytes():
+    value = int(os.environ.get("MEMT_MAX_HOST_STATE_BYTES", "0"))
+    if value < 0:
+        raise ValueError("MEMT_MAX_HOST_STATE_BYTES must be nonnegative")
+    return value
+
+
+def gpu_published_slots(logical_sessions):
+    slots = int(os.environ.get("MEMT_MAX_GPU_PUBLISHED_SLOTS", str(logical_sessions)))
+    if not 1 <= slots <= logical_sessions:
+        raise ValueError(
+            "MEMT_MAX_GPU_PUBLISHED_SLOTS is outside the logical session limit"
+        )
+    return slots
