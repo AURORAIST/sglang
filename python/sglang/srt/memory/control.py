@@ -63,6 +63,9 @@ def audit_state(scheduler: Any) -> dict:
     state: dict = {"rank": scheduler.ps.dp_rank or 0}
     memory = getattr(scheduler, "memory", None)
     state["sessions"] = memory.audit() if memory is not None else {}
+    worker = getattr(getattr(memory, "runtime", None), "worker_sessions", None)
+    if worker is not None:
+        state["memt_slots"] = worker.audit_slots()
 
     kv_allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
     if kv_allocator is not None:

@@ -44,7 +44,7 @@ def test_concurrent_cold_query_coalesces_restore(monkeypatch):
             dp_size=1,
             clock=lambda: 0,
         )
-        service.sessions["s1"] = Session(0, token="lease", expires=30)
+        service.sessions["s1"] = Session(0, token="lease", expires=30, gpu_ready=False)
 
         def query(nonce):
             return service.prepare(
@@ -73,6 +73,80 @@ def test_concurrent_cold_query_coalesces_restore(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_gpu_ready_follows_current_placement_without_initial_probe(monkeypatch):
+    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "64")
+
+    async def scenario():
+        actions = []
+
+        class Channel:
+            async def call(self, rank, action, **payload):
+                actions.append(action)
+                if action == "evict":
+                    return {"residency": "dram_resident"}
+                if action == "restore":
+                    if payload["migration_id"] == "old":
+                        return {
+                            "residency": "gpu_resident",
+                            "current_residency": "dram_resident",
+                        }
+                    return {"residency": "gpu_resident"}
+                return {}
+
+        service = SessionService(
+            Channel,
+            {
+                "max_prefill_tokens": 8,
+                "chunk_tokens": 1,
+                "memt_runtime": {
+                    "max_sessions_per_rank": 2,
+                    "max_inflight_commits_per_rank": 1,
+                    "min_kv_tokens": 1,
+                },
+            },
+            dp_size=1,
+            clock=lambda: 0,
+        )
+        state = service.sessions["s1"] = Session(0, token="lease", expires=30)
+
+        async def query():
+            request, internal, entry, _ = await service.prepare(
+                {
+                    "rid": "memt|s1|query|test",
+                    "memt_lease": "lease",
+                    "input_ids": [1],
+                    "sampling_params": {"max_new_tokens": 1},
+                }
+            )
+            await service.finish(request, internal, entry, success=True)
+
+        assert state.gpu_ready is None
+        await query()
+        assert actions == ["prepare", "fence"]
+        assert state.gpu_ready is True
+
+        async def migrate(action, migration_id):
+            await service.control(
+                {
+                    "session": "s1",
+                    "lease": "lease",
+                    "action": action,
+                    "migration_id": migration_id,
+                }
+            )
+
+        await migrate("evict", "out")
+        assert state.gpu_ready is False
+        await migrate("restore", "back")
+        assert state.gpu_ready is True
+        await query()
+        assert actions == ["prepare", "fence", "evict", "restore", "prepare", "fence"]
+        await migrate("restore", "old")
+        assert state.gpu_ready is False
+
+    asyncio.run(scenario())
+
+
 def _gloo_migration(rank, rendezvous):
     import torch
 
@@ -92,6 +166,7 @@ def _gloo_migration(rank, rendezvous):
 def _tp_migration(rank, group):
     import torch
 
+    from sglang.srt.memory.protocol import CapacityError
     from sglang.srt.memory.runtime.residency import MigrationPending, ResidencyManager
     from sglang.srt.memory.runtime.state import StatePool
     from sglang.srt.memory.runtime.transfer import TransferError
@@ -114,6 +189,19 @@ def _tp_migration(rank, group):
     pool.ensure("s1")
     original = pool.published("s1")
     pool.storage[2][original.slot].fill_(rank + 1)
+    allocate = residency.host.allocate
+
+    def fail_prepare(*args):
+        raise CapacityError("rank prepare failed")
+
+    if rank == 1:
+        residency.host.allocate = fail_prepare
+    with pytest.raises(CapacityError, match="rank prepare failed"):
+        residency.migrate(scheduler, "s1", "evict", "rejected")
+    assert pool.published("s1") == original
+    assert residency.host.used_slots() == 0
+    assert not residency.active
+    residency.host.allocate = allocate
     copy = residency.transfer.copy_gpu_to_host
 
     def fail_copy(*args):
@@ -153,6 +241,31 @@ def _tp_migration(rank, group):
     handle = pool.published("s1")
     assert torch.equal(pool.storage[2][handle.slot], torch.full((3,), rank + 1.0))
     assert residency.host.used_slots() == 0
+
+    release = pool.return_slot
+    released = []
+
+    def fail_first_release(source):
+        if rank == 1 and not released:
+            released.append(False)
+            raise SessionError("rank source release failed")
+        released.append(True)
+        release(source)
+
+    pool.return_slot = fail_first_release
+    with pytest.raises(MigrationPending, match="rank source release failed"):
+        residency.migrate(scheduler, "s1", "evict", "release-failed")
+    assert pool.published("s1") is None
+    assert pool.free_slots == (1 if rank == 1 else 2)
+    with pytest.raises(MigrationPending):
+        sessions.prepare("memt|s1|query|release-pending")
+    outcome = residency.migrate(scheduler, "s1", "evict", "release-failed")
+    assert outcome["residency"] == "dram_resident"
+    assert pool.free_slots == 2
+    assert released.count(True) == 1
+    assert residency.migrate(scheduler, "s1", "evict", "release-failed") == outcome
+    assert released.count(True) == 1
+    assert residency.host.used_slots() == 1
 
 
 def _simulate_two_ranks(monkeypatch, scenario):

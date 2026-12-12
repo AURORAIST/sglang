@@ -429,3 +429,27 @@ def test_new_instance_does_not_inherit_published_version(runtime, scheduler, cal
     call("close", instance="old")
     call("create", instance="new")
     assert call("status", instance="new")["published_version"] == 0
+
+
+def test_cold_reset_and_clone_require_restore(runtime, call, monkeypatch):
+    from sglang.srt.memory.protocol import RestoreRequired, SessionError
+
+    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "64")
+    sessions = runtime.worker_sessions
+    call("create")
+    call("begin", transaction="candidate")
+    with pytest.raises(SessionError, match="idle"):
+        call("evict", migration_id="candidate")
+    call("abort", transaction="candidate")
+    call("evict", migration_id="out")
+    before = sessions.audit_slots()
+    with pytest.raises(RestoreRequired):
+        call("reset")
+    with pytest.raises(RestoreRequired):
+        call("create", "clone", source="s1")
+    assert not sessions.contains("clone")
+    assert sessions.audit_slots() == before
+    call("restore", migration_id="back")
+    call("create", "clone", source="s1")
+    assert sessions.contains("clone")
+    call("reset")

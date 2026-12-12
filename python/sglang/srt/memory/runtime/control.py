@@ -81,6 +81,12 @@ class WorkerControl:
         self.scheduler = scheduler
         self.runtime = scheduler.tp_worker.model_runner.model.memt_runtime
         self.sessions = self.runtime.worker_sessions
+        if self.sessions.residency is None:
+            capacity = host_capacity_bytes()
+            if capacity:
+                from sglang.srt.memory.runtime.residency import ResidencyManager
+
+                self.sessions.residency = ResidencyManager(self.sessions, capacity)
 
     def dispatch(self, envelope):
         handlers = {
@@ -176,13 +182,8 @@ class WorkerControl:
             raise ValueError("Invalid MemT migration_id")
         if version is not None and (type(version) is not int or version < 0):
             raise ValueError("expected_version must be a nonnegative integer")
-        capacity = host_capacity_bytes()
-        if capacity == 0:
-            raise CapacityError("MemT Host state pool is disabled")
         if self.sessions.residency is None:
-            from sglang.srt.memory.runtime.residency import ResidencyManager
-
-            self.sessions.residency = ResidencyManager(self.sessions, capacity)
+            raise CapacityError("MemT Host state pool is disabled")
         if envelope["action"] == "make_gpu_room":
             return self.sessions.residency.make_gpu_room(
                 self.scheduler,
@@ -223,6 +224,11 @@ class WorkerControl:
             finish_close()
             raise
         finish_close()
+        # A replay returns the original outcome, which can differ from the
+        # session's latest placement after a subsequent migration.
+        current = residency.state(session)
+        if result["residency"] != current:
+            return {**result, "current_residency": current}
         return result
 
     def _publish(self, envelope):

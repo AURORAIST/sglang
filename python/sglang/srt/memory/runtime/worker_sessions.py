@@ -256,6 +256,24 @@ class WorkerSessions:
         }
         del self.transactions[session]
 
+    def audit_slots(self):
+        pool = self.pool
+        host = self.residency.host if self.residency is not None else None
+        return {
+            "gpu_used": pool.max_published + pool.max_commits - pool.free_slots,
+            "host_used": host.used_slots() if host is not None else 0,
+            "active_leases": len(self.requests),
+            "retiring_leases": len(self.retiring),
+            "published": {
+                session: {
+                    "slot": handle.slot,
+                    "generation": handle.generation,
+                }
+                for session in pool.sessions
+                if (handle := pool.published(session)) is not None
+            },
+        }
+
     def status(self, session):
         self.require(session)
         transaction_state = self.transactions.get(session)

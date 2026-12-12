@@ -50,7 +50,9 @@ class Session:
     restore_task: asyncio.Task | None = None
     migration: tuple[str, str, int | None] | None = None
     instance: str = field(default_factory=lambda: uuid4().hex)
-    gpu_ready: bool = False
+    # None means unallocated or unknown. Only a known cold session needs an
+    # ensure_gpu RPC before prepare; the worker remains authoritative.
+    gpu_ready: bool | None = None
 
 
 class SessionService:
@@ -105,7 +107,7 @@ class SessionService:
             # leaves only this session uncertain until a new fence is acknowledged.
             if not isinstance(error, (ValueError, SessionError)):
                 state.uncertain = True
-                state.gpu_ready = False
+                state.gpu_ready = None
             if isinstance(error, RestoreRequired):
                 state.gpu_ready = False
             raise
@@ -481,7 +483,6 @@ class SessionService:
         if state.migration is not None and state.migration != request:
             raise SessionError("Retry the pending MemT migration with its original ID")
         state.migration = request
-        state.gpu_ready = False
         try:
             result = await self._call(
                 state,
@@ -495,6 +496,11 @@ class SessionService:
             raise
         state.migration = None
         state.uncertain = False
+        residency = result.get("current_residency", result.get("residency"))
+        if residency is not None:
+            state.gpu_ready = {"gpu_resident": True, "dram_resident": False}.get(
+                residency
+            )
         return result
 
     async def _allocate_request(
@@ -517,8 +523,7 @@ class SessionService:
 
     async def _ensure_gpu(self, session, state):
         try:
-            result = await self._migrate(state, session, "ensure_gpu", uuid4().hex)
-            state.gpu_ready = result["residency"] == "gpu_resident"
+            await self._migrate(state, session, "ensure_gpu", uuid4().hex)
         finally:
             state.restore_task = None
             state.busy = False
@@ -530,7 +535,7 @@ class SessionService:
         automatic_restore = (
             self.host_residency
             and request.operation == "query"
-            and (not self._state(request.session).gpu_ready)
+            and self._state(request.session).gpu_ready is False
         )
         state = self._owned(request.session, token, join_restore=automatic_restore)
         if payload.get("session_params") and not state.retain_kv:
