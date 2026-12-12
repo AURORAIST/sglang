@@ -978,6 +978,14 @@ class Scheduler(
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
         self.session_controller = SessionController(self.tree_cache)
+        # Matrix memory is mounted on the session lifecycle when the model
+        # package declared it; every other model keeps the native path.
+        self.memory = self.create_session_memory()
+        if self.memory is not None:
+            self.session_controller.on_session_closed = self.memory.on_native_closed
+            # A client-created memory session opens its KV from the control
+            # plane, not from `open_session`; both paths must attach memory.
+            self.session_controller.on_session_opened = self.memory.on_native_opened
         self.forward_sleep_time = None
         self._engine_paused = False
 
@@ -1331,9 +1339,11 @@ class Scheduler(
         )
 
     def init_request_dispatcher(self):
+        self._generate_request_handler = self.handle_generate_request
+        get_internal_state = self.get_internal_state
         self._request_dispatcher = TypeBasedDispatcher(
             [
-                (TokenizedGenerateReqInput, self.handle_generate_request),
+                (TokenizedGenerateReqInput, self._generate_request_handler),
                 (TokenizedEmbeddingReqInput, self.handle_embedding_request),
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
@@ -1399,7 +1409,7 @@ class Scheduler(
                 ),
                 (FreezeGCReq, self.handle_freeze_gc),
                 (ShutdownReq, self.handle_shutdown),
-                (GetInternalStateReq, self.get_internal_state),
+                (GetInternalStateReq, get_internal_state),
                 (SetInternalStateReq, self.set_internal_state),
                 (RpcReqInput, self.handle_rpc_request),
                 (ExpertDistributionReq, self.expert_distribution_handle),
@@ -2073,6 +2083,13 @@ class Scheduler(
         self,
         recv_req: TokenizedGenerateReqInput,
     ):
+        if self.memory is not None:
+            rejection = self.memory.check_admission(recv_req)
+            if rejection is not None:
+                return rejection
+        return self._handle_generate_request(recv_req)
+
+    def _handle_generate_request(self, recv_req: TokenizedGenerateReqInput):
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -2361,7 +2378,9 @@ class Scheduler(
 
         # Process each request in the batch
         for tokenized_req in recv_req:
-            self.handle_generate_request(tokenized_req)
+            output = self._generate_request_handler(tokenized_req)
+            if output is not None:
+                self.ipc_channels.send_to_tokenizer.send_output(output, tokenized_req)
 
     def _prefetch_kvcache(self, req: Req):
         if self.enable_hicache_storage:
@@ -3188,6 +3207,9 @@ class Scheduler(
                     ),
                 )
             self.new_token_ratio_tracker.current = new_token_ratio
+            if self.memory is not None:
+                for req in retracted_reqs:
+                    self.memory.on_retract(req)
             for req in reqs_to_abort:
                 abort_reason: FINISH_ABORT = req.to_finish
                 self.ipc_channels.send_to_tokenizer.send_output(
@@ -3589,6 +3611,10 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+        if self.memory is not None:
+            # Terminal native requests must stop owning a prepared memory
+            # record, otherwise a later publish sees an active request.
+            self.memory.on_step_finished(getattr(batch, "reqs", ()))
 
     def maybe_send_health_check_signal(self):
         if self.return_health_check_ipcs:
@@ -3874,6 +3900,10 @@ class Scheduler(
         return success
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
+        if self.memory is not None:
+            memory_output = self.dispatch_memory_control(recv_req)
+            if memory_output is not None:
+                return memory_output
         ret = dict(vars(get_server_args()))  # vars returns a ref to obj.__dict__
         ret["last_gen_throughput"] = self.metrics_reporter.last_gen_throughput
         ret["memory_usage"] = {
@@ -4045,14 +4075,9 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
-            if req.session is not None and req.session.streaming:
-                # A queued turn can own the streaming admission flag even
-                # before it has KV. No result processor will retire this turn.
-                req.session.abort_req()
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
                 self.tree_cache.release_aborted_request(req.rid)
-            self.ipc_channels.send_to_tokenizer.send_output(AbortReq(rid=req.rid), req)
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:
                 release_kv_cache(req, self.tree_cache)
@@ -4076,7 +4101,16 @@ class Scheduler(
                 and self.disaggregation_mode != DisaggregationMode.DECODE
             ):
                 release_kv_cache(req, self.tree_cache, is_insert=False)
+            if req.session is not None and req.session.streaming:
+                # A queued turn can hold admission before it owns KV. This
+                # path has no result processor to retire it.
+                req.session.abort_req(req)
+            self.ipc_channels.send_to_tokenizer.send_output(AbortReq(rid=req.rid), req)
             logger.debug(f"Abort queued request. {req.rid=}")
+            if self.memory is not None:
+                # A queued request never reaches a result processor, so its
+                # prepared memory record has to be fenced here.
+                self.memory.on_abort(req.rid)
 
         if self.dllm_config is not None:
             for req in self.dllm_manager.pop_aborted_reqs(
@@ -4416,8 +4450,28 @@ class Scheduler(
             raise ValueError(f"Unrecognized ExpertDistributionReq value: {recv_req=}")
         return ExpertDistributionReqOutput()
 
+    def create_session_memory(self):
+        """Mount session memory for a model that allocated a memory runtime."""
+        runner = getattr(self.tp_worker, "model_runner", None)
+        runtime = getattr(getattr(runner, "model", None), "memt_runtime", None)
+        if runtime is None:
+            return None
+        from sglang.srt.memory.mount import SessionMemory
+
+        return SessionMemory(self, runtime)
+
+    def dispatch_memory_control(self, recv_req: GetInternalStateReq):
+        from sglang.srt.memory.control import dispatch_control, routes_memory_control
+
+        if not routes_memory_control(recv_req.rid):
+            return None
+        return dispatch_control(self, recv_req)
+
     def open_session(self, recv_req: OpenSessionReqInput):
-        output = self.session_controller.open(recv_req)
+        if self.memory is not None:
+            output = self.memory.open(recv_req)
+        else:
+            output = self.session_controller.open(recv_req)
         if self.ps.pp_rank == 0 and self.ps.tp_rank == 0 and self.ps.attn_cp_rank == 0:
             return output
         return None
@@ -4425,6 +4479,14 @@ class Scheduler(
     def close_session(self, recv_req: CloseSessionReqInput):
         if self.server_args.enable_session_radix_cache:
             self.tree_cache.release_radix_session(recv_req.session_id)
+        if self.memory is not None and self.memory.handles(recv_req.session_id):
+            if recv_req.session_id in self.session_controller:
+                # Memory state is released by the close-completed event, after
+                # the native KV (and any deferred release) is really gone.
+                self.session_controller.close(recv_req)
+            else:
+                self.memory.close(recv_req.session_id, native_released=True)
+            return
         if recv_req.session_id in self.session_controller or not (
             self.server_args.enable_session_radix_cache
         ):

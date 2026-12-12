@@ -23,6 +23,8 @@ import os
 from contextlib import nullcontext
 from typing import Any, Optional
 
+from fastapi import HTTPException, Request
+
 logger = logging.getLogger(__name__)
 
 _CONTROL_PREFIX = None
@@ -628,8 +630,6 @@ def _install_audit_route(app: Any, manager: Any, dp_size: int) -> None:
     Both routes reveal session identifiers and pool internals, so they exist
     only when ``MEMT_AUDIT_TOKEN`` is set and require it in a header.
     """
-    from fastapi import HTTPException, Request
-
     token = os.environ.get("MEMT_AUDIT_TOKEN")
     if not token:
         return

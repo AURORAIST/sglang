@@ -26,6 +26,9 @@ pytest.importorskip("sglang.srt.models.memt", reason="In-tree memory models are 
 pytest.importorskip("sglang", reason="SGLang must be importable (Linux + GPU)")
 
 MODEL_PATH = os.environ.get("MEMT_ACCEPTANCE_MODEL")
+# Reuse an already running server (same flags) instead of paying a model load
+# per run. Set this only to a server launched with the flags in _launch.
+BASE_URL = os.environ.get("MEMT_ACCEPTANCE_BASE_URL")
 # Tensor-parallel size for the served model. The 67G bf16 checkpoint does not fit
 # on a single 80G/97G device together with its KV budget, so multi-GPU hosts pass
 # 2 (or more) here.
@@ -112,6 +115,8 @@ class Server:
         return total
 
     def stop(self) -> None:
+        if self.process is None:
+            return
         self.process.terminate()
         try:
             self.process.wait(timeout=60)
@@ -165,6 +170,22 @@ def _launch(tmp_path, *, extra_flags=(), timeout=1800.0) -> Server:
 @pytest.fixture(scope="session")
 def server(tmp_path_factory) -> Server:
     """One server for the whole run: single rank, fixed memory configuration."""
+    if BASE_URL:
+        external = Server(base_url=BASE_URL.rstrip("/"), process=None, log_path="")
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(
+                    external.base_url + "/health", timeout=30
+                ) as reply:
+                    if reply.status == 200:
+                        break
+            except (urllib.error.URLError, OSError):
+                time.sleep(2)
+        else:
+            raise RuntimeError(f"{BASE_URL} is not serving")
+        yield external
+        return
     running = _launch(tmp_path_factory.mktemp("memt_server"))
     yield running
     running.stop()
@@ -182,9 +203,28 @@ def dp_server(tmp_path_factory) -> Server:
     running.stop()
 
 
+@pytest.fixture(scope="session")
+def codec():
+    """Chat encoding for the served checkpoint: turns and prompts as token IDs.
+
+    ``NativeClient`` speaks token IDs only, so the acceptance tests build every
+    commit and query payload with the checkpoint's own chat template instead of
+    inventing token sequences.
+    """
+    if not MODEL_PATH:
+        pytest.skip("set MEMT_ACCEPTANCE_MODEL to a MemT model directory")
+    from transformers import AutoTokenizer
+
+    from sglang.srt.memory.client import load_chat_format
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+    chat_format, _ = load_chat_format(MODEL_PATH, tokenizer=tokenizer)
+    return chat_format
+
+
 @pytest.fixture()
 def client(server):
-    """A protocol client with an empty session and its own lease scope."""
+    """A protocol client bound to the acceptance server."""
     from sglang.srt.memory.client import NativeClient
 
     return NativeClient(server.base_url)
@@ -197,24 +237,69 @@ def dp_client(dp_server):
     return NativeClient(dp_server.base_url)
 
 
+def open_session(client, *, retain_kv: bool = False) -> str:
+    """Create a server session; ``retain_kv`` opts into native KV retention.
+
+    ``NativeClient.create_session`` does not expose the retention flag, and KV
+    continuity is exactly what T1/T5 observe, so the create is issued directly.
+    """
+    from uuid import uuid4
+
+    session_id = uuid4().hex
+    client.control(session_id, "create", retain_kv=retain_kv)
+    return session_id
+
+
+def close_session(client, session_id: str) -> None:
+    try:
+        client.close(session_id)
+    except Exception:
+        # A test may already have closed it; that is not a failure here.
+        pass
+
+
 @pytest.fixture()
 def session(client):
-    """Create a server session and always close it, even on failure."""
-    session_id = client.create_session()
-    try:
-        yield session_id
-    finally:
-        try:
-            client.close(session_id)
-        except Exception:
-            # A test may already have closed it; that is not a failure here.
-            pass
+    """A plain session: memory slots, no native KV retention."""
+    session_id = open_session(client)
+    yield session_id
+    close_session(client, session_id)
 
 
-def status(client, session_id: str) -> dict:
+@pytest.fixture()
+def kv_session(client):
+    """A session that also retains native KV across turns."""
+    session_id = open_session(client, retain_kv=True)
+    yield session_id
+    close_session(client, session_id)
+
+
+def begin(client, session_id: str, ids, lease: str | None = None):
+    """Open a transaction and commit one encoded turn into it."""
+    from uuid import uuid4
+
+    if lease is None:
+        lease = client.control(session_id, "acquire", ttl=600)["lease"]
+    transaction = uuid4().hex
+    client.control(session_id, "begin", lease=lease, transaction=transaction)
+    client.commit(session_id, ids, lease=lease, transaction=transaction)
+    return lease, transaction
+
+
+def publish_turn(client, codec, session_id: str, question: str, answer: str) -> str:
+    """Commit and publish one complete turn; returns its transaction ID."""
+    lease, transaction = begin(client, session_id, codec.turn(question, answer))
+    client.control(session_id, "publish", lease=lease, transaction=transaction)
+    client.control(session_id, "release", lease=lease)
+    return transaction
+
+
+def status(client, session_id: str, *, lease: str | None = None) -> dict:
     """The session's own account of its state, as the protocol reports it."""
-    with client.lease(session_id) as lease:
+    if lease is not None:
         return client.control(session_id, "status", lease=lease)
+    with client.lease(session_id) as acquired:
+        return client.control(session_id, "status", lease=acquired)
 
 
 def audit_ranks(server: Server) -> list[dict]:

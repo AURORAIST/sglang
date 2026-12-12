@@ -22,6 +22,8 @@ from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,16 @@ class _VirtualNode:
     pass
 
 
+def _detach_native_state(req: Req) -> None:
+    req.req_pool_idx = None
+    req.kv = None
+    req.mamba_pool_idx = None
+    req.mamba_ping_pong_track_buffer = None
+    req.mamba_next_track_idx = None
+    req.mamba_last_track_seqlen = None
+    req.mamba_branching_seqlen = None
+
+
 @dataclass
 class SessionSlot:
     """Holds KV state between streaming session turns."""
@@ -47,6 +59,10 @@ class SessionSlot:
     req_pool_idx: Optional[int] = None
     kv_committed_len: int = 0
     kv: Optional[ReqKvInfo] = None
+
+    # Published session-memory version this KV was computed against. A publish
+    # bumps the session's version, so a mismatch means these rows are stale.
+    memory_version: int = 0
 
     # First req's radix tree node (for dec_lock_ref on session close)
     last_node: Any = None
@@ -90,13 +106,7 @@ class SessionSlot:
         # the req still has a ping-pong buffer and skip alloc, causing
         # the slot's tensor to be reused by a new req and leaked when
         # the slot is later freed.
-        req.req_pool_idx = None
-        req.kv = None
-        req.mamba_pool_idx = None
-        req.mamba_ping_pong_track_buffer = None
-        req.mamba_next_track_idx = None
-        req.mamba_last_track_seqlen = None
-        req.mamba_branching_seqlen = None
+        _detach_native_state(req)
 
     def restore_to_req(self, req: Req):
         """Restore KV state from this slot into an incoming request."""
@@ -118,6 +128,16 @@ class SessionSlot:
         # must remain intact for idempotent restoration.
 
 
+def _forward_cache_attribute(name: str) -> property:
+    def get(cache: StreamingSession):
+        return getattr(cache.inner, name)
+
+    def set_value(cache: StreamingSession, value: object) -> None:
+        setattr(cache.inner, name, value)
+
+    return property(get, set_value)
+
+
 class StreamingSession(BasePrefixCache):
     """Adds streaming-session KV save/restore on top of any BasePrefixCache.
 
@@ -131,48 +151,51 @@ class StreamingSession(BasePrefixCache):
     def __init__(self, inner: BasePrefixCache):
         self.inner = inner
         self.slots: Dict[str, SessionSlot] = {}
+        # Current published memory version per session; absent means "not a
+        # memory session", which leaves native behaviour untouched.
+        self.memory_versions: Dict[str, int] = {}
+        # Version each admitted request reads, keyed by request id. A request
+        # whose session was published over while it ran must not cache its rows
+        # under the new version, because they were computed from the old state.
+        self.admission_versions: Dict[str, int] = {}
 
-    # -- Forward PrefixCacheTrait properties to inner cache --
+    def set_memory_version(
+        self, session_id: Optional[str], version: Optional[int]
+    ) -> None:
+        """Record the session's published memory version (None forgets it).
 
-    @property
-    def req_to_token_pool(self):
-        return self.inner.req_to_token_pool
+        Existing slots keep the version they were built with, so a later
+        publish makes them unusable instead of silently rewriting history.
+        """
+        if session_id is None:
+            return
+        if version is None:
+            self.memory_versions.pop(session_id, None)
+        else:
+            self.memory_versions[session_id] = version
 
-    @req_to_token_pool.setter
-    def req_to_token_pool(self, value):
-        self.inner.req_to_token_pool = value
+    def _new_slot(self, session_id: str) -> SessionSlot:
+        slot = SessionSlot(
+            memory_version=self.memory_versions.get(session_id, 0)
+        )
+        self.slots[session_id] = slot
+        return slot
 
-    @property
-    def token_to_kv_pool_allocator(self):
-        return self.inner.token_to_kv_pool_allocator
-
-    @token_to_kv_pool_allocator.setter
-    def token_to_kv_pool_allocator(self, value):
-        self.inner.token_to_kv_pool_allocator = value
-
-    @property
-    def page_size(self):
-        return self.inner.page_size
-
-    @page_size.setter
-    def page_size(self, value):
-        self.inner.page_size = value
-
-    @property
-    def disable(self):
-        return self.inner.disable
-
-    @disable.setter
-    def disable(self, value):
-        self.inner.disable = value
-
-    @property
-    def metrics_collector(self):
-        return self.inner.metrics_collector
-
-    @metrics_collector.setter
-    def metrics_collector(self, value):
-        self.inner.metrics_collector = value
+    # Expose the writable fields required by the cache interface. At runtime,
+    # descriptors keep their values in the wrapped cache.
+    if TYPE_CHECKING:
+        req_to_token_pool: ReqToTokenPool
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
+        page_size: int
+        disable: bool
+    else:
+        req_to_token_pool = _forward_cache_attribute("req_to_token_pool")
+        token_to_kv_pool_allocator = _forward_cache_attribute(
+            "token_to_kv_pool_allocator"
+        )
+        page_size = _forward_cache_attribute("page_size")
+        disable = _forward_cache_attribute("disable")
+        metrics_collector = _forward_cache_attribute("metrics_collector")
 
     # -- Condition helpers (used by embedded-mode callers for pre-dispatch) --
 
@@ -208,14 +231,31 @@ class StreamingSession(BasePrefixCache):
         if req is None:
             return None
         session = req.session
-        if session is None or not session.streaming:
+        if session is None or not session.owns_streaming_request(req):
             return None
         slot = self.slots.get(session.session_id)
+        if req.to_finish is not None:
+            # An earlier scheduling attempt may already have restored this
+            # slot. Drop the borrowed references before taking the raw path.
+            if (
+                slot is not None
+                and slot.req_pool_idx is not None
+                and req.req_pool_idx == slot.req_pool_idx
+            ):
+                _detach_native_state(req)
+                req.kv_committed_len = 0
+            session.abort_req(req)
+            req.session = None
+            return None
         if slot is None or slot.kv is None:
             return None
-        if req.to_finish is not None:
-            session.abort_req()
-            req.session = None
+        current = self.memory_versions.get(session.session_id, slot.memory_version)
+        if slot.memory_version != current:
+            # Memory was published after these rows were computed; reusing them
+            # would continue from state the model no longer has. The rows can
+            # never be read again, so their KV, Mamba and tree-lock resources
+            # must go back to the allocators now instead of at session close.
+            self.discard_slot(session.session_id)
             return None
         return slot
 
@@ -278,62 +318,76 @@ class StreamingSession(BasePrefixCache):
     def try_cache_finished_req(
         self, req: Req, is_insert: bool = True, **kwargs
     ) -> bool:
-        """Handles a streaming-session finish (save slot / mid-abort nuke).
+        """Retire or release the native state for a streaming request.
         Returns True if handled; False means caller runs its raw path."""
         session = req.session
         if session is None or not session.streaming:
             return False
+        assert session.owns_streaming_request(
+            req
+        ), "Streaming request is no longer active"
 
         from sglang.srt.managers.schedule_batch import FINISH_ABORT
 
         req_kv = req.kv
         assert req_kv is not None, "A finishing streaming request must own KV"
         session_id = session.session_id
+        current = self.memory_versions.get(session_id)
+        admitted = self.admission_versions.pop(req.rid, None)
+        if admitted is not None and current is not None and admitted != current:
+            # The session's state was published over while this request ran, so
+            # its rows belong to a state nobody may read again. Hand this
+            # request's native state to the slot and release it once, so the
+            # pool rows go back exactly where they came from.
+            slot = self.slots.get(session_id)
+            if slot is not None and (
+                slot.req_pool_idx is None or slot.req_pool_idx != req.req_pool_idx
+            ):
+                # A different row: releasing it and this request's row in one
+                # slot would free the former without returning the latter.
+                self.discard_slot(session_id)
+                slot = None
+            is_first = slot is None
+            if is_first:
+                slot = self._new_slot(session_id)
+            slot.save_from_req(req, is_first=is_first)
+            self.release_session(session_id)
+            _detach_native_state(req)
+            if isinstance(req.finished_reason or req.to_finish, FINISH_ABORT):
+                session.abort_req(req)
+            else:
+                session.finish_req(req)
+            return True
         slot = self.slots.get(session_id)
+        # A slot whose rows this request did not adopt still owns KV, Mamba
+        # state and a tree lock. Saving over it would drop those references
+        # without returning them, so reclaim it first.
+        slot = self._reclaim_stale_slot(session_id, req, slot)
         is_first = slot is None
 
-        # Mid-processing abort only. Pre-aborted reqs have session=None
-        # (set in find_active_slot) and never reach here.
-        # Nuke all KV via release_session, delete slot. Token IDs stay
-        # in req_nodes (finish_req was never called -> last successful
-        # req). Next request re-prefills from scratch.
-        if isinstance(req.finished_reason, FINISH_ABORT):
+        reason = req.finished_reason or req.to_finish
+        aborted = isinstance(reason, FINISH_ABORT)
+        if aborted or not req.finished():
+            # Preemption must return the native capacity it was invoked to
+            # recover. Retry rebuilds KV from the same request and retains
+            # admission. Terminal abort retires admission after release.
             if slot is None:
-                # First-request mid-processing abort: create ephemeral
-                # slot from req state so release_session handles cleanup.
-                # Include last_node/cache_protected_len from the req so
-                # release_session calls dec_lock_ref on the tree lock.
-                # Also carry the mamba refs over so _free_slot_mamba can
-                # return the (possibly extra_buffer ping-pong) slots to
-                # the mamba pool; otherwise the abort orphans them.
-                slot = SessionSlot(
-                    req_pool_idx=req.req_pool_idx,
-                    kv=copy.copy(req_kv),
-                    last_node=req.last_node,
-                    cache_protected_len=req.cache_protected_len,
-                    swa_uuid_for_lock=req.swa_uuid_for_lock,
-                    mamba_pool_idx=req.mamba_pool_idx,
-                    mamba_ping_pong_track_buffer=req.mamba_ping_pong_track_buffer,
+                slot = self._new_slot(session_id)
+            elif slot.kv is not None:
+                req_kv.kv_allocated_len = max(
+                    slot.kv.kv_allocated_len, req_kv.kv_allocated_len
                 )
-                self.slots[session_id] = slot
-                # Slot now owns the mamba state — drop the req's refs so
-                # the abort fall-through doesn't double-free.
-                req.mamba_pool_idx = None
-                req.mamba_ping_pong_track_buffer = None
-            slot_kv = slot.kv
-            assert slot_kv is not None, "A streaming abort must have a KV record"
-            slot_kv.kv_allocated_len = max(
-                slot_kv.kv_allocated_len, req_kv.kv_allocated_len
+            slot.save_from_req(req, is_first=is_first)
+            slot.memory_version = self.memory_versions.get(
+                session_id, slot.memory_version
             )
             self.release_session(session_id)
-            req.req_pool_idx = None
-            req.kv = None
-            session.abort_req()
+            if aborted:
+                session.abort_req(req)
             return True
 
         if slot is None:
-            slot = SessionSlot()
-            self.slots[session_id] = slot
+            slot = self._new_slot(session_id)
 
         finished_len = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
@@ -342,6 +396,8 @@ class StreamingSession(BasePrefixCache):
         self._trim_overshoot(req, finished_len)
 
         slot.save_from_req(req, is_first=is_first)
+        # These rows were just computed against the session's current memory.
+        slot.memory_version = self.memory_versions.get(session_id, slot.memory_version)
         # Inherit the authoritative finished length on the slot, not the lagging
         # req clock (under overlap + honest committed the clock lags the in-flight
         # verify by ~1, which would short-change inheritance). Clamp to allocated
@@ -362,7 +418,7 @@ class StreamingSession(BasePrefixCache):
         Returns False for first-turn non-chunked (caller must run raw radix
         insert to set up the initial tree lock)."""
         session = req.session
-        if session is None or not session.streaming:
+        if session is None or not session.owns_streaming_request(req):
             return False
         if chunked:
             pool_idx, extend_range = req.req_pool_idx, req.extend_range
@@ -417,6 +473,40 @@ class StreamingSession(BasePrefixCache):
         slot = self.slots.pop(session_id, None)
         if slot is None:
             return
+        logger.info(
+            "Session KV released: %s", session_id
+        )
+        self._release_slot(slot)
+
+    def discard_slot(self, session_id: str) -> bool:
+        """Return a slot's resources to their allocators without closing the
+        session. Used when the published memory moved on and its KV can never
+        be read again."""
+        slot = self.slots.pop(session_id, None)
+        if slot is None:
+            return False
+        self._release_slot(slot)
+        return True
+
+    def _reclaim_stale_slot(
+        self, session_id: str, req: Req, slot: Optional[SessionSlot]
+    ) -> Optional[SessionSlot]:
+        """Drop a slot this request is not taking over.
+
+        A finishing request either adopted the slot's rows (same pool row) and
+        is extending them, or it computed fresh KV. In the second case the
+        slot's KV, Mamba state and tree lock belong to a state nothing can read
+        any more and must be freed before the new state overwrites them.
+        """
+        if slot is None or slot.kv is None:
+            return slot
+        if slot.req_pool_idx is not None and slot.req_pool_idx == req.req_pool_idx:
+            return slot
+        self.discard_slot(session_id)
+        return None
+
+    def _release_slot(self, slot: SessionSlot) -> None:
+        """Free the pool resources and tree lock a slot still holds."""
         protected_len = slot.cache_protected_len
         lock_node = slot.last_node
         slot_kv = slot.kv
@@ -425,9 +515,7 @@ class StreamingSession(BasePrefixCache):
             if slot_kv is not None
             else 0
         )
-        logger.info(
-            "Session KV released: %s (%d tokens freed)", session_id, tokens_freed
-        )
+        logger.info("Session KV rows returned: %d tokens", tokens_freed)
 
         if lock_node is not None:
             if slot.swa_uuid_for_lock is not None:
@@ -510,6 +598,8 @@ class StreamingSession(BasePrefixCache):
         alloc/free paths (same convention as the sibling ``session_held_*``
         accessors).
         """
+        from sglang.srt.memory.counts import count_buffer_slots, count_index_slots
+
         total = 0
         for slot in self.slots.values():
             in_batch = (
@@ -517,10 +607,13 @@ class StreamingSession(BasePrefixCache):
             )
             if in_batch:
                 continue
-            if slot.mamba_pool_idx is not None:
-                total += slot.mamba_pool_idx.numel()
-            if slot.mamba_ping_pong_track_buffer is not None:
-                total += slot.mamba_ping_pong_track_buffer.numel()
+            total += count_index_slots(slot.mamba_pool_idx)
+            # A lazy buffer keeps -1 in the entries it never allocated; counting
+            # elements would report capacity instead of occupancy.
+            total += count_buffer_slots(
+                slot.mamba_ping_pong_track_buffer,
+                getattr(self.req_to_token_pool, "enable_mamba_extra_buffer_lazy", False),
+            )
         return total
 
     def _free_slot_mamba(self, slot: SessionSlot) -> None:

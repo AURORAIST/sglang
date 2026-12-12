@@ -234,6 +234,11 @@ class SessionMemory:
                 # Only a successful publish makes the candidate readable, and
                 # only then may the next turn be admitted.
                 self.note_publish(session)
+        if action == "abort" and ok:
+            # The candidate is discarded, so the previously published state is
+            # the readable one again; leaving the marker set would keep the
+            # session unreadable for the rest of its life.
+            self.pending_commit.discard(session)
 
     # -- request lifecycle --
 

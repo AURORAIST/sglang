@@ -125,10 +125,20 @@ class MemoryRequestMiddleware:
         if failure:
             return await self._exception(send, failure)
         if not success:
+            # Admission refuses a memory request with an abort reason the caller
+            # has to see; only an unreadable response falls back to the generic
+            # transport wording.
+            reason = None
+            if isinstance(result, dict):
+                finish = (result.get("meta_info") or {}).get("finish_reason") or {}
+                if finish.get("type") == "abort" and isinstance(
+                    finish.get("message"), str
+                ):
+                    reason = finish["message"]
             return await self._error(
                 send,
                 status if status >= 400 else 502,
-                "Native request failed or returned an incomplete result",
+                reason or "Native request failed or returned an incomplete result",
             )
         result["meta_info"]["id"] = request.rid
         await self._json(send, status, result)

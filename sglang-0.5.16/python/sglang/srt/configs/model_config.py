@@ -42,6 +42,25 @@ from sglang.utils import is_in_ci
 
 logger = logging.getLogger(__name__)
 
+
+def _register_memt_config(model_path: str) -> None:
+    """Register the in-tree MemT config classes before HF resolves the checkpoint.
+
+    A MemT checkpoint ships a remote-code config whose backbone lives nested in
+    ``backbone_configs``; that object has no flat ``num_attention_heads`` /
+    ``hidden_size``, so ``ModelConfig`` cannot derive shapes from it. The in-tree
+    classes flatten those fields, and importing the package registers them with
+    ``AutoConfig``. Only MemT checkpoints trigger the import.
+    """
+    try:
+        with open(os.path.join(model_path, "config.json")) as handle:
+            model_type = json.load(handle).get("model_type", "")
+    except (OSError, ValueError):
+        return
+    if isinstance(model_type, str) and model_type.startswith("memt_"):
+        import sglang.srt.models.memt  # noqa: F401  (registers MemT configs)
+
+
 MIMO_V2_MODEL_ARCHS = (
     "MiMoV2ForCausalLM",
     "MiMoV2FlashForCausalLM",
@@ -511,6 +530,7 @@ class ModelConfig:
         context_length: Optional[int] = None,
         **kwargs,
     ):
+        _register_memt_config(model_path or server_args.model_path)
         quantization = (
             server_args.speculative_draft_model_quantization
             if is_draft_model

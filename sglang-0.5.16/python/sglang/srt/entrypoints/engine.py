@@ -222,6 +222,14 @@ class Engine(EngineScoreMixin, EngineBase):
                 kwargs["log_level"] = "error"
             server_args = self.server_args_class(**kwargs)
         self.server_args = server_args
+        from sglang.srt.memory.config import declares_memory
+
+        if declares_memory(getattr(server_args, "model_config", None)):
+            raise ValueError(
+                "A matrix memory server must be launched with the HTTP server "
+                "(sglang serve / python -m sglang.launch_server): the offline "
+                "Engine does not expose the memory session protocol"
+            )
         logger.info(f"{server_args=}")
 
         # Pre-initialize tokenizer_manager so the atexit handler in

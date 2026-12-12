@@ -16,7 +16,7 @@ import logging
 import time
 import uuid
 from array import array
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Callable, Dict, Optional
 
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
@@ -94,7 +94,7 @@ class Session:
         self.last_active_time: float = time.monotonic()
         self.req_nodes: Dict[str, SessionReqNode] = {}
         self.close_on_finish: bool = False
-        self._inflight: bool = False
+        self._active_streaming_req: Optional[Req] = None
         # Token-array lengths of last_req as of its finish_req. The share path
         # appends speculatively beyond these; only finish_req confirms them, so
         # _share_token_arrays trims back first (heals aborted turns).
@@ -217,7 +217,10 @@ class Session:
         abort_message = ""
         if self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
-            if self._inflight:
+            if self.close_on_finish:
+                abort = True
+                abort_message = "Streaming session is closing."
+            elif self._inflight:
                 abort = True
                 abort_message = "Streaming session already has an active request."
             elif session_params.replace:
@@ -325,16 +328,24 @@ class Session:
             new_req.set_finish_with_abort(abort_message)
         elif self.streaming:
             # req_nodes is NOT updated here — finish_req() handles it.
-            self._inflight = True
+            self._active_streaming_req = new_req
         else:
             new_req_node = SessionReqNode(new_req, last_req_node)
             self.req_nodes[req.rid] = new_req_node
 
         return new_req
 
-    def finish_req(self, req):
+    @property
+    def _inflight(self) -> bool:
+        """Compatibility status for callers waiting for native retirement."""
+        return self._active_streaming_req is not None
+
+    def owns_streaming_request(self, req: Req) -> bool:
+        return self._active_streaming_req is req
+
+    def finish_req(self, req: Req):
         """Update req_nodes after a streaming request finishes successfully."""
-        self._inflight = False
+        assert self.owns_streaming_request(req), "Streaming request is no longer active"
         if self.req_nodes:
             [prev_node] = self.req_nodes.values()
             prev_node.req.session = None
@@ -344,10 +355,12 @@ class Session:
         self.committed_origin_len = len(req.origin_input_ids)
         self.committed_unpadded_len = len(req.origin_input_ids_unpadded)
         self.committed_fill_len = len(req.full_untruncated_fill_ids)
+        self._active_streaming_req = None
 
-    def abort_req(self):
-        """Clear inflight flag on abort (req_nodes stays unchanged)."""
-        self._inflight = False
+    def abort_req(self, req: Req) -> None:
+        """Retire this request and keep the last successful turn available."""
+        if self.owns_streaming_request(req):
+            self._active_streaming_req = None
 
 
 class SessionController:
@@ -355,12 +368,20 @@ class SessionController:
         self.sessions: Dict[str, Session] = {}
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
+        # Invoked once a native session and its retained KV are fully gone.
+        # Session memory is released from here, never the other way round.
+        self.on_session_closed: Optional[Callable[[str], None]] = None
+        self.on_session_opened: Optional[Callable[[str], None]] = None
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self.sessions
 
     def get(self, session_id: str) -> Optional[Session]:
         return self.sessions.get(session_id)
+
+    def is_idle(self, session_id: str) -> bool:
+        session = self.get(session_id)
+        return session is None or not (session._inflight or session.close_on_finish)
 
     def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
@@ -380,6 +401,24 @@ class SessionController:
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
             )
+            if self.on_session_opened is not None:
+                # A session may also be opened by a component that is not the
+                # scheduler (memory control opens KV for a client-created
+                # session); the observer keeps that path symmetrical with close.
+                #
+                # The observer may attach state the session cannot exist
+                # without. If it fails, the session must not be left behind:
+                # callers then see a failed open, which is what lets the memory
+                # side roll its own create back.
+                try:
+                    self.on_session_opened(session_id)
+                except Exception:
+                    self.sessions.pop(session_id, None)
+                    logger.exception(
+                        "Session %s was rolled back: its state could not be attached",
+                        session_id,
+                    )
+                    return OpenSessionReqOutput(session_id=session_id, success=False)
             return OpenSessionReqOutput(session_id=session_id, success=True)
 
     def close(self, recv_req: CloseSessionReqInput):
@@ -391,18 +430,7 @@ class SessionController:
 
     def _close(self, session_id: str):
         session = self.sessions[session_id]
-        req = None
-        has_unfinished_request = False
         if session.streaming and session._inflight:
-            has_unfinished_request = True
-        elif session.streaming and session.req_nodes:
-            assert len(session.req_nodes) == 1
-            [last_node] = session.req_nodes.values()
-            req = last_node.req
-            if not req.finished():
-                has_unfinished_request = True
-
-        if has_unfinished_request:
             # An in-flight request is still decoding on this session's KV
             # memory. Freeing now would corrupt the scheduler. Mark the
             # session for deferred cleanup: the request keeps its session
@@ -433,6 +461,8 @@ class SessionController:
 
         self.tree_cache.release_session(session_id)
         del self.sessions[session_id]
+        if self.on_session_closed is not None:
+            self.on_session_closed(session_id)
         log_info_on_rank0(
             logger, f"Session closed: {session_id} (active={len(self.sessions)})"
         )
@@ -446,14 +476,12 @@ class SessionController:
             pending = [
                 sid
                 for sid, session in self.sessions.items()
-                if session.close_on_finish and self._all_requests_finished(session)
+                if session.close_on_finish and not session._inflight
             ]
             for sid in pending:
                 log_info_on_rank0(
                     logger, f"Deferred close ready for session {sid}, releasing."
                 )
-                # Reset close_on_finish so _close proceeds with the release.
-                self.sessions[sid].close_on_finish = False
                 self._close(sid)
 
             timed_out = [
@@ -462,12 +490,6 @@ class SessionController:
             for sid in timed_out:
                 log_info_on_rank0(logger, f"Session {sid} timed out, closing.")
                 self._close(sid)
-
-    @staticmethod
-    def _all_requests_finished(session: Session) -> bool:
-        if not session.req_nodes:
-            return True
-        return all(node.req.finished() for node in session.req_nodes.values())
 
     @staticmethod
     def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):

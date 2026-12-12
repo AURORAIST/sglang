@@ -2423,6 +2423,27 @@ def _setup_and_run_http_server(
     if tokenizer_manager is not None:
         tokenizer_manager._subprocess_watchdog = subprocess_watchdog
 
+    # Session-scoped matrix memory: the correlated control channel and the
+    # /memt routes must exist before the app starts serving.
+    if tokenizer_manager is not None:
+        from sglang.srt.memory.config import memory_server_enabled
+
+        if memory_server_enabled(tokenizer_manager.model_config):
+            from types import SimpleNamespace
+
+            from sglang.srt.memory.control import (
+                install_http_routes,
+                install_tokenizer_control,
+            )
+
+            install_tokenizer_control(tokenizer_manager)
+            install_http_routes(
+                SimpleNamespace(app=app, get_global_state=get_global_state),
+                tokenizer_manager.model_config,
+                server_args,
+                tokenizer_manager,
+            )
+
     if server_args.enable_metrics:
         add_prometheus_track_response_middleware(app)
 
@@ -2668,6 +2689,13 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    # Memory models must be launched under their own policy before any worker
+    # exists, otherwise every worker would have to rediscover it.
+    from sglang.srt.memory.config import apply_server_defaults
+    from sglang.srt.memory.startup import enforce_memory_startup
+
+    enforce_memory_startup(server_args)
+    apply_server_defaults(server_args)
     # Launch subprocesses
     (
         tokenizer_manager,

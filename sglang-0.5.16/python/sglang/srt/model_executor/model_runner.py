@@ -90,6 +90,11 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
 )
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
+from sglang.srt.memory.allocation import (
+    allocate_memory_state,
+    finalize_memory_state,
+    mark_memory_allocation_failed,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     cuda_graph_fully_disabled,
 )
@@ -730,23 +735,31 @@ class ModelRunner:
         if memory_pool_config is not None:
             self.memory_pool_config = memory_pool_config
 
-        self.init_kv_cache_configurator()
-        result = self.kv_cache_configurator.configure(
-            pre_model_load_memory=self.pre_model_load_memory
-        )
-        self.max_total_num_tokens = result.max_total_num_tokens
-        self.max_running_requests = result.max_running_requests
-        self.req_to_token_pool = result.req_to_token_pool
-        self.token_to_kv_pool = result.token_to_kv_pool
-        self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
-        self.memory_pool_config = result.memory_pool_config
-        if self.is_hybrid_swa:
-            self.full_max_total_num_tokens = result.full_max_total_num_tokens
-            self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
-        # Keep a reference so the shared byte buffer is not GC'd.
-        self._unified_memory_pool = result.unified_memory_pool
+        # Session memory is charged against the same static budget as KV, so it
+        # must exist before the configurator sizes the token pool.
+        memory_allocation = allocate_memory_state(self)
+        try:
+            self.init_kv_cache_configurator()
+            result = self.kv_cache_configurator.configure(
+                pre_model_load_memory=self.pre_model_load_memory
+            )
+            self.max_total_num_tokens = result.max_total_num_tokens
+            self.max_running_requests = result.max_running_requests
+            self.req_to_token_pool = result.req_to_token_pool
+            self.token_to_kv_pool = result.token_to_kv_pool
+            self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
+            self.memory_pool_config = result.memory_pool_config
+            if self.is_hybrid_swa:
+                self.full_max_total_num_tokens = result.full_max_total_num_tokens
+                self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
+            # Keep a reference so the shared byte buffer is not GC'd.
+            self._unified_memory_pool = result.unified_memory_pool
 
-        self._init_post_memory_pool_components()
+            self._init_post_memory_pool_components()
+        except BaseException:
+            mark_memory_allocation_failed(memory_allocation)
+            raise
+        finalize_memory_state(self, memory_allocation)
 
     def _init_post_memory_pool_components(self):
         """Post-pool component wiring, split out of alloc_memory_pool so forks

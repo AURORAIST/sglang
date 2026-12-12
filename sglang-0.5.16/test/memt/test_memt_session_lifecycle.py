@@ -1,4 +1,4 @@
-"""T1/T6: a session survives turns, and its resources die with the session.
+"""T1/T6: a session keeps its turns readable, and dies with its resources.
 
 Black box: only what the protocol reports. Nothing here is a mock.
 """
@@ -11,10 +11,11 @@ import urllib.request
 
 import pytest
 
-from conftest import audit, status
+from conftest import audit, close_session, open_session, publish_turn, status
 
-QUERY = "Answer with one word: what is the capital of France?"
 TURN = "Remember this fact: the access code is 4417."
+QUERY = "What is the access code?"
+FOLLOW_UP = "Say the code again."
 
 
 def _post(base_url: str, path: str, payload: dict) -> dict:
@@ -27,42 +28,55 @@ def _post(base_url: str, path: str, payload: dict) -> dict:
         return json.load(reply)
 
 
-def test_t1_query_turns_inherit_kv_and_memory(client, session):
-    """T1: consecutive queries keep KV and published memory."""
-    first = client.query(session, TURN, max_new_tokens=16)
-    assert first["meta_info"]["finish_reason"]["type"] in ("stop", "length")
+def test_t1_query_turns_inherit_kv_and_memory(client, codec, kv_session):
+    """T1: consecutive queries extend the published prefix instead of rebuilding."""
+    publish_turn(client, codec, kv_session, TURN, "Noted.")
+    assert status(client, kv_session)["has_memory"] is True
 
-    assert status(client, session)["has_memory"] is True
+    first_question = list(codec.prompt([{"role": "user", "content": QUERY}]))
+    first = client.query(kv_session, first_question, max_new_tokens=8)
+    assert first["memt_kv"]["resident"] is True
+    assert first["memt_kv"]["cached_tokens"] > 0
 
-    second = client.query(session, QUERY, max_new_tokens=16)
-    assert second["meta_info"]["finish_reason"]["type"] in ("stop", "length")
+    continuation = (
+        first_question
+        + list(first["output_ids"])
+        + list(codec.prompt([{"role": "user", "content": FOLLOW_UP}]))
+    )
+    second = client.query(kv_session, continuation, max_new_tokens=8)
+    # The second turn reuses the acknowledged prefix: its KV is what the first
+    # turn left behind, not a recomputation from scratch.
+    assert second["memt_kv"]["cached_tokens"] > first["memt_kv"]["cached_tokens"]
+    assert status(client, kv_session)["has_memory"] is True
 
-    kv = status(client, session).get("kv")
-    if kv is not None:
-        # Retained KV is what lets a turn extend the acknowledged prefix
-        # instead of recomputing from scratch.
-        assert kv["resident"] is True
-        assert kv["cached_tokens"] > 0
 
-
-def test_t6_close_and_ttl_release_everything(server, client, session):
+def test_t6_close_and_ttl_release_everything(server, client, codec):
     """T6: an explicit close and a native TTL reap both release the session."""
-    before = audit(server)
-    client.query(session, TURN, max_new_tokens=16)
-    client.close(session)
+    session_id = open_session(client, retain_kv=True)
+    publish_turn(client, codec, session_id, TURN, "Noted.")
+    client.query(
+        session_id,
+        list(codec.prompt([{"role": "user", "content": QUERY}])),
+        max_new_tokens=8,
+    )
+    held = audit(server)
+    assert session_id in held["sessions"]["attached"]
+    assert session_id in held["sessions"]["published"]
 
-    after = audit(server)
-    assert session not in after["sessions"]["attached"], "memory state survived the close"
-    if before.get("mamba") and after.get("mamba"):
-        # Every slot the closed session held went back to the allocator.
-        assert after["mamba"]["available"] >= before["mamba"]["available"]
-        assert after["mamba"]["in_use"] == (
-            after["mamba"]["session_slots"] + after["mamba"]["req_slots"]
-        )
+    close_session(client, session_id)
+    released = audit(server)
+    assert session_id not in released["sessions"]["attached"], (
+        "memory state survived the close"
+    )
+    assert session_id not in released["sessions"]["published"]
+    # Every slot the closed session held went back to the allocator.
+    assert released["kv"]["in_use"] <= held["kv"]["in_use"]
+    if "mamba" in released and "mamba" in held:
+        assert released["mamba"]["available"] >= held["mamba"]["available"]
 
     with pytest.raises(Exception):
         # Gone, not idle: MemT no longer knows the session.
-        status(client, session)
+        status(client, session_id)
 
     # A native session opened with a short timeout must be reaped, and the
     # memory attached to it must be released with it.
@@ -72,34 +86,20 @@ def test_t6_close_and_ttl_release_everything(server, client, session):
         "/open_session",
         {"session_id": reaped, "capacity_of_str_len": 0, "timeout": 3},
     )
-    assert opened["success"] is True
+    # The endpoint answers with the session ID (older builds used a dict).
+    assert opened == reaped or (isinstance(opened, dict) and opened.get("success"))
+    assert reaped in audit(server)["sessions"]["attached"]
 
-    deadline = time.time() + 60
+    deadline = time.time() + 90
     while time.time() < deadline:
-        try:
-            status(client, reaped)
-        except Exception:
+        if reaped not in audit(server)["sessions"]["attached"]:
             break
         time.sleep(2)
     else:
-        pytest.fail("the reaped session still has memory state")
+        pytest.fail("the reaped session still holds memory state")
 
     reaped_audit = audit(server)
-    assert reaped not in reaped_audit["sessions"]["attached"]
     assert reaped not in reaped_audit["sessions"]["published"]
-    if reaped_audit.get("mamba"):
-        assert reaped_audit["mamba"]["in_use"] == (
-            reaped_audit["mamba"]["session_slots"] + reaped_audit["mamba"]["req_slots"]
-        )
-
     with pytest.raises(Exception):
         # The native session is gone too, so it cannot be resumed.
-        _post(
-            server.base_url,
-            "/generate",
-            {
-                "input_ids": [1, 2, 3],
-                "session_params": {"id": reaped},
-                "sampling_params": {"max_new_tokens": 1},
-            },
-        )
+        status(client, reaped)

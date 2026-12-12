@@ -9,19 +9,21 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import audit_ranks, status
+from conftest import audit_ranks, begin, close_session, open_session, status
 
 TURN = "Remember this fact: the access code is 4417."
 QUERY = "What is the access code?"
 
 
-def test_t8_publish_is_visible_on_every_rank(dp_client, dp_server):
-    session = dp_client.create_session()
+def question(codec):
+    return list(codec.prompt([{"role": "user", "content": QUERY}]))
+
+
+def test_t8_publish_is_visible_on_every_rank(dp_client, codec, dp_server):
+    session = open_session(dp_client)
     try:
-        lease = dp_client.control(session, "acquire", ttl=600)["lease"]
-        dp_client.control(session, "begin", lease=lease, transaction="tx-dp")
-        dp_client.commit(session, TURN, lease=lease, transaction="tx-dp")
-        dp_client.control(session, "publish", lease=lease, transaction="tx-dp")
+        lease, transaction = begin(dp_client, session, codec.turn(TURN, "Noted."))
+        dp_client.control(session, "publish", lease=lease, transaction=transaction)
         dp_client.control(session, "release", lease=lease)
 
         published = status(dp_client, session)
@@ -44,28 +46,23 @@ def test_t8_publish_is_visible_on_every_rank(dp_client, dp_server):
         # The HTTP layer may route each request to a different rank; every one
         # of them must answer from the published state.
         for _ in range(6):
-            result = dp_client.query(session, QUERY, max_new_tokens=8)
+            result = dp_client.query(session, question(codec), max_new_tokens=8)
             assert result["meta_info"]["finish_reason"]["type"] in ("stop", "length")
             assert status(dp_client, session)["has_memory"] is True
     finally:
-        try:
-            dp_client.close(session)
-        except Exception:
-            pass
+        close_session(dp_client, session)
 
 
-def test_t8_no_rank_keeps_an_unpublished_commit(dp_client):
+def test_t8_no_rank_keeps_an_unpublished_commit(dp_client, codec):
     """A commit that was not published keeps every rank unreadable."""
-    session = dp_client.create_session()
+    session = open_session(dp_client)
     try:
-        lease = dp_client.control(session, "acquire", ttl=600)["lease"]
-        dp_client.control(session, "begin", lease=lease, transaction="tx-dp2")
-        dp_client.commit(session, TURN, lease=lease, transaction="tx-dp2")
+        lease, _ = begin(dp_client, session, codec.turn(TURN, "Noted."))
 
         blocked = 0
         for _ in range(4):
             with pytest.raises(Exception) as error:
-                dp_client.query(session, QUERY, max_new_tokens=4)
+                dp_client.query(session, question(codec), lease=lease, max_new_tokens=4)
             if "not published" in str(error.value):
                 blocked += 1
         assert blocked == 4, "some rank admitted a turn before publish"
@@ -73,7 +70,4 @@ def test_t8_no_rank_keeps_an_unpublished_commit(dp_client):
         dp_client.control(session, "recover", lease=lease)
         dp_client.control(session, "release", lease=lease)
     finally:
-        try:
-            dp_client.close(session)
-        except Exception:
-            pass
+        close_session(dp_client, session)
