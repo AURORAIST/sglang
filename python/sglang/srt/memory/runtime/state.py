@@ -56,7 +56,7 @@ class StatePool:
             for size in (max_sessions_per_rank, max_inflight_commits_per_rank)
         ):
             raise ValueError("Session and commit capacities must be positive integers")
-        state_bytes_per_session(layer_shapes)
+        self.slot_bytes = state_bytes_per_session(layer_shapes)
         self.max_sessions = max_sessions_per_rank
         self.max_commits = max_inflight_commits_per_rank
         self.max_published = (
@@ -94,6 +94,38 @@ class StatePool:
     @property
     def free_slots(self) -> int:
         return len(self._free)
+
+    def snapshot(self) -> dict:
+        """Return worker-local GPU pool accounting without exposing slot IDs."""
+        allocated = tuple(self._allocated.values())
+        published_allocated = sum(
+            handle.role == "published" for handle in allocated
+        )
+        candidate_allocated = sum(
+            handle.role == "candidate" for handle in allocated
+        )
+        published_bound = len(self.sessions)
+        total_slots = len(self._generations)
+        free_slots = len(self._free)
+        allocated_slots = len(allocated)
+        return {
+            "device": str(next(iter(self.storage.values())).device),
+            "layer_count": len(self.storage),
+            "slot_bytes": self.slot_bytes,
+            "tensor_storage_bytes": self.nbytes,
+            "logical_session_capacity": self.max_sessions,
+            "total_slots": total_slots,
+            "free_slots": free_slots,
+            "allocated_slots": allocated_slots,
+            "published_capacity": self.max_published,
+            "published_allocated_slots": published_allocated,
+            "published_bound_sessions": published_bound,
+            "published_unbound_slots": published_allocated - published_bound,
+            "candidate_capacity": self.max_commits,
+            "candidate_allocated_slots": candidate_allocated,
+            "leased_handles": len(self._leases),
+            "lease_references": sum(self._leases.values()),
+        }
 
     def has_published_capacity(self):
         return (

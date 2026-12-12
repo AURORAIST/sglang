@@ -37,6 +37,8 @@ class HostStatePool:
         }
         if max_bytes < 0 or chunk_bytes <= 0:
             raise ValueError("Invalid MemT host pool byte budget")
+        self.max_bytes = max_bytes
+        self.chunk_bytes = chunk_bytes
         self.max_slots = max_bytes // self.slot_bytes
         self.chunk_slots = max(1, chunk_bytes // self.slot_bytes)
         self.pin_memory = pin_memory
@@ -145,6 +147,42 @@ class HostStatePool:
     def used_slots(self):
         with self._lock:
             return sum(len(chunk.allocated) for chunk in self._chunks.values())
+
+    def snapshot(self) -> dict:
+        """Return a consistent snapshot of allocated DRAM pool metadata."""
+        with self._lock:
+            chunks = tuple(self._chunks.values())
+            allocated_capacity_slots = self._capacity
+            allocated_slots = sum(len(chunk.allocated) for chunk in chunks)
+            free_allocated_slots = sum(len(chunk.free) for chunk in chunks)
+            borrowed_slots = sum(len(chunk.borrows) for chunk in chunks)
+            borrow_references = sum(
+                sum(chunk.borrows.values()) for chunk in chunks
+            )
+            allocated_tensor_bytes = allocated_capacity_slots * self.slot_bytes
+            effective_budget_bytes = self.max_slots * self.slot_bytes
+            return {
+                "budget_bytes": self.max_bytes,
+                "effective_budget_bytes": effective_budget_bytes,
+                "budget_slack_bytes": self.max_bytes - effective_budget_bytes,
+                "slot_bytes": self.slot_bytes,
+                "max_slots": self.max_slots,
+                "chunk_target_bytes": self.chunk_bytes,
+                "chunk_slots": self.chunk_slots,
+                "chunk_count": len(chunks),
+                "allocated_capacity_slots": allocated_capacity_slots,
+                "allocated_slots": allocated_slots,
+                "free_allocated_slots": free_allocated_slots,
+                "unallocated_budget_slots": self.max_slots
+                - allocated_capacity_slots,
+                "allocated_tensor_bytes": allocated_tensor_bytes,
+                "pinned_tensor_bytes": (
+                    allocated_tensor_bytes if self.pin_memory else 0
+                ),
+                "borrowed_slots": borrowed_slots,
+                "borrow_references": borrow_references,
+                "pin_memory": self.pin_memory,
+            }
 
     def shrink_empty_chunks(self):
         with self._lock:
