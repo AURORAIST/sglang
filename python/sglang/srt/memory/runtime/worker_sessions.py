@@ -45,6 +45,7 @@ class PreparedRequest:
     lease: StateLease
     complete: bool = False
     receipt: str | None = None
+    accessed: bool = False
 
     @property
     def slot(self):
@@ -78,6 +79,8 @@ class WorkerSessions:
         self.has_memory[session] = (
             self.has_memory[source] if source is not None else False
         )
+        if self.residency is not None:
+            self.residency.register(session)
 
     def contains(self, session):
         return session in self.memory_read
@@ -116,14 +119,22 @@ class WorkerSessions:
         for storage in self.pool.storage.values():
             storage[destination].copy_(storage[source])
 
-    def begin(self, session, transaction):
-        self.require_gpu_access(session)
+    def needs_begin(self, session, transaction):
+        self.require(session)
         if session in self.transactions:
             if self.transactions[session].id == transaction:
-                return
+                return False
             raise SessionError("Session already has a transaction")
+        if not isinstance(transaction, str) or not transaction:
+            raise ValueError("A transaction ID is required")
         if len(self.transactions) >= self.pool.max_commits:
             raise CapacityError("Transaction capacity exhausted")
+        return True
+
+    def begin(self, session, transaction):
+        self.require_gpu_access(session)
+        if not self.needs_begin(session, transaction):
+            return
         published = self._ensure_published_slot(session)
         handle = self.pool.allocate(session, "candidate", transaction)
         try:
@@ -134,8 +145,6 @@ class WorkerSessions:
         self.transactions[session] = Transaction(
             transaction, handle, has_memory=self.has_memory[session]
         )
-        if self.residency is not None:
-            self.residency.touch(session)
 
     def transaction(self, session, transaction):
         self.require(session)
@@ -171,8 +180,35 @@ class WorkerSessions:
         self.requests[rid] = PreparedRequest(
             request, StateLease(request, handle), receipt=receipt
         )
-        if self.residency is not None:
-            self.residency.touch(request.session)
+
+    def note_request_access(self, rid):
+        record = self.requests.get(rid)
+        if (
+            record is not None
+            and not record.accessed
+            and (
+                record.request.operation == "commit"
+                or self.memory_read[record.request.session]
+            )
+        ):
+            record.accessed = True
+            if self.residency is not None:
+                self.residency.touch(record.request.session)
+
+    def evictable_published_sessions(self):
+        leased = {
+            record.request.session
+            for records in (self.requests, self.retiring)
+            for record in records.values()
+        }
+        return [
+            (session, self.instances[session])
+            for session in self.pool.sessions
+            if session in self.instances
+            and session not in leased
+            and session not in self.transactions
+            and session not in self.deferred_slots
+        ]
 
     def advance(self, rid, count):
         """Record a commit whose forward already wrote the transaction slot."""

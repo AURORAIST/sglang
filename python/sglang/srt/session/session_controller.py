@@ -379,6 +379,10 @@ class SessionController:
     def get(self, session_id: str) -> Optional[Session]:
         return self.sessions.get(session_id)
 
+    def is_idle(self, session_id: str) -> bool:
+        session = self.get(session_id)
+        return session is None or not (session._inflight or session.close_on_finish)
+
     def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
         if session_id in self.sessions:

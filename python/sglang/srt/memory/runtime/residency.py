@@ -13,8 +13,9 @@ from sglang.srt.memory.protocol import (
     UnknownSessionError,
 )
 from sglang.srt.memory.runtime.config import auto_eviction_enabled
-from sglang.srt.memory.runtime.eviction import EvictionPolicy
+from sglang.srt.memory.runtime.eviction import EvictionCoordinator
 from sglang.srt.memory.runtime.host_state import HostStatePool
+from sglang.srt.memory.runtime.policy import LRUPolicy
 from sglang.srt.memory.runtime.transfer import TransferError, TransferManager
 
 
@@ -43,7 +44,9 @@ class ResidencyManager:
         self.active = {}
         self.results = {}
         self.pending_close = set()
-        self.eviction = EvictionPolicy(self) if auto_eviction_enabled() else None
+        self.eviction = (
+            EvictionCoordinator(self, LRUPolicy()) if auto_eviction_enabled() else None
+        )
 
     def state(self, session):
         operation = self.active.get(session)
@@ -67,40 +70,43 @@ class ResidencyManager:
         if session in self.active:
             raise MigrationPending("MemT session has an unfinished migration")
 
-    def require_gpu_access(self, session):
+    def admission_state(self, session):
         self.require_available(session)
         if session in self.pending_close:
             raise MigrationPending("MemT session is closing")
-        if session in self.cold:
+        return self.state(session)
+
+    def require_gpu_access(self, session):
+        if self.admission_state(session) == "dram_resident":
             raise RestoreRequired("restore_required")
 
-    @staticmethod
-    def lifecycle_busy(session, memory):
-        return memory is not None and any(
-            session in getattr(memory, name)
-            for name in (
-                "pending_commit",
-                "publishing",
-                "invalidation_pending",
-                "_closing",
-            )
-        )
+    def eviction_candidates(self, scheduler, requester, instance):
+        self.sessions.require(requester, instance)
+        memory = getattr(scheduler, "memory", None)
+        controller = getattr(scheduler, "session_controller", None)
+        eligible = {}
+        for session, incarnation in self.sessions.evictable_published_sessions():
+            if (
+                session == requester
+                or session in self.active
+                or session in self.pending_close
+            ):
+                continue
+            if memory is not None and not memory.can_evict(session):
+                continue
+            if controller is not None and not controller.is_idle(session):
+                continue
+            version = memory.get_published_version(session) if memory is not None else 0
+            eligible[session] = (incarnation, version)
+        return self.gpu.has_published_capacity(), eligible
 
-    def can_evict(self, session, memory, leased):
-        return (
-            self.sessions.contains(session)
-            and self.gpu.published(session) is not None
-            and session not in self.active
-            and session not in self.pending_close
-            and session not in self.sessions.transactions
-            and session not in self.sessions.deferred_slots
-            and session not in leased
-            and not self.lifecycle_busy(session, memory)
-        )
+    def register(self, session):
+        if self.eviction is not None:
+            self.eviction.policy.on_create(session)
 
     def touch(self, session):
         if self.eviction is not None:
-            self.eviction.touch(session)
+            self.eviction.policy.on_access(session)
 
     @staticmethod
     def _check_topology(scheduler):
@@ -152,7 +158,7 @@ class ResidencyManager:
             return "finished", version, result
 
         memory = getattr(scheduler, "memory", None)
-        version = memory.published.get(session, 0) if memory is not None else 0
+        version = memory.get_published_version(session) if memory is not None else 0
         operation = self.active.get(session)
         if operation is not None:
             if (operation.id, operation.action, operation.expected) != (
@@ -170,7 +176,7 @@ class ResidencyManager:
             raise MigrationPending("MemT session is closing")
         if expected is not None and expected != version:
             raise SessionError("Published MemT version changed")
-        if self.lifecycle_busy(session, memory):
+        if memory is not None and not memory.can_evict(session):
             raise SessionError("MemT session has unfinished lifecycle work")
         gpu = self.gpu.published(session)
         host = self.cold.get(session)
@@ -419,8 +425,6 @@ class ResidencyManager:
         self._vote(scheduler, lambda: self._commit(session, operation), pending=True)
         self._vote(scheduler, lambda: self._release_source(operation), pending=True)
         del self.active[session]
-        if action != "evict":
-            self.touch(session)
         result = self._result(session, version, migration_id)
         self._remember(session, migration_id, action, expected, version, result)
         return result

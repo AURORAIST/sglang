@@ -370,13 +370,16 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
     retire state the previous forward was still writing, so it must not run
     concurrently with one.
     """
-    from sglang.srt.memory.runtime.config import MIGRATION_ACTIONS
+    from sglang.srt.memory.runtime.config import (
+        MIGRATION_ACTIONS,
+        coordinated_admission,
+    )
     from sglang.srt.memory.runtime.control import worker_control
 
     memory = getattr(scheduler, "memory", None)
     stream = getattr(scheduler, "forward_stream", None)
     action = envelope.get("action")
-    migration = action in MIGRATION_ACTIONS
+    voted = action in MIGRATION_ACTIONS or coordinated_admission(envelope)
     ok = False
     result: Any = None
     if memory is not None:
@@ -388,14 +391,14 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
 
             # Migration synchronizes as part of its TP phase vote. A rank may not
             # fail outside the vote while its peers are inside that collective.
-            if not migration and action != "fence":
+            if not voted and action != "fence":
                 stream.synchronize()
             context = torch.cuda.stream(stream)
         with context:
             try:
                 result = worker_control(scheduler, envelope)
             finally:
-                if stream is not None and not migration:
+                if stream is not None and not voted:
                     stream.synchronize()
         ok = True
     finally:

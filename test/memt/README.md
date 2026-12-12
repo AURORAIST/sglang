@@ -35,13 +35,18 @@ Source Release failure.
 
 ## PR4 pressure acceptance
 
-The tokenizer first tries the normal allocation. On Published GPU slot
-pressure, the owner's Worker ranks agree on an idle LRU victim. The policy
-hands the victim to the existing PR3 migration protocol, then retries the
-original allocation. A replay with inconsistent TP receipts stops before a
-second eviction. The audit reports victim selections, completed evictions,
-terminal failures, missing common candidates, and replay disagreements
-under `memt_slots.auto_eviction`.
+With PR4 enabled, a single Worker Prepare or Begin handles capacity pressure,
+TP victim agreement, eviction, and the final GPU Lease or Candidate allocation.
+No scheduler request can claim the freed slot between those steps. The
+coordinator uses the existing PR3 migration protocol. Its retry journal stops
+inconsistent TP replays before a second eviction.
+
+LRU orders eligible Sessions in creation order until their first access.
+A request updates recency once after a successful Memory Forward; a successful
+Publish also updates it. Prepare, Begin, Restore, Evict, and Status preserve
+the prior order. A Query with memory reads disabled does not update recency.
+The audit reports selections, completed evictions, terminal failures, missing
+common candidates, and replay disagreements under `memt_slots.auto_eviction`.
 
 On the same CUDA setup, run:
 

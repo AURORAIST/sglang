@@ -3,7 +3,6 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import chain
 
 from sglang.srt.memory.protocol import CapacityError
 
@@ -18,12 +17,12 @@ class EvictionAttempt:
     error: tuple[type[Exception], str] | None = None
 
 
-class EvictionPolicy:
+class EvictionCoordinator:
     """Choose a common victim and reuse PR3's normal eviction transaction."""
 
-    def __init__(self, residency):
+    def __init__(self, residency, policy):
         self.residency = residency
-        self.recent = OrderedDict()
+        self.policy = policy
         self.attempts = {}
         self.decisions = {
             "selected": 0,
@@ -33,12 +32,8 @@ class EvictionPolicy:
             "replay_disagreement": 0,
         }
 
-    def touch(self, session):
-        self.recent[session] = None
-        self.recent.move_to_end(session)
-
     def forget(self, session):
-        self.recent.pop(session, None)
+        self.policy.on_close(session)
         self.attempts.pop(session, None)
 
     def pending(self, session, request_id):
@@ -78,30 +73,13 @@ class EvictionPolicy:
 
     def _candidates(self, scheduler, requester, instance):
         manager = self.residency
-        manager.sessions.require(requester, instance)
-        memory = getattr(scheduler, "memory", None)
-        controller = getattr(scheduler, "session_controller", None)
-        # Unvisited residents (for example a clone) precede sessions in the LRU.
-        ordered = [s for s in manager.gpu.sessions if s not in self.recent]
-        ordered.extend(self.recent)
-        leased = {
-            record.request.session
-            for record in chain(
-                manager.sessions.requests.values(), manager.sessions.retiring.values()
-            )
-        }
-        candidates = []
-        for session in ordered:
-            if session == requester or not manager.can_evict(session, memory, leased):
-                continue
-            native = controller.get(session) if controller is not None else None
-            if getattr(native, "_inflight", False) or getattr(
-                native, "close_on_finish", False
-            ):
-                continue
-            version = memory.published.get(session, 0) if memory is not None else 0
-            candidates.append((session, manager.sessions.instances[session], version))
-        return manager.gpu.has_published_capacity(), candidates
+        has_capacity, eligible = manager.eviction_candidates(
+            scheduler, requester, instance
+        )
+        return has_capacity, [
+            (session, *eligible[session])
+            for session in self.policy.order_candidates(tuple(eligible))
+        ]
 
     def make_room(self, scheduler, requester, request_id, instance):
         # Imported here because the policy uses the residency failure contract.

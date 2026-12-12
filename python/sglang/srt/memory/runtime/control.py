@@ -13,6 +13,7 @@ from uuid import uuid4
 from sglang.srt.memory.protocol import (
     SNAPSHOT_FORMAT,
     CapacityError,
+    MemoryRequest,
     PublishedCapacityError,
     RestoreRequired,
     SessionError,
@@ -22,6 +23,7 @@ from sglang.srt.memory.protocol import (
 from sglang.srt.memory.runtime.config import (
     MIGRATION_ACTIONS,
     control_timeout_seconds,
+    coordinated_admission,
     host_capacity_bytes,
 )
 from sglang.srt.memory.runtime.kv import close_kv, kv_status, open_kv, reset_kv
@@ -112,7 +114,11 @@ class WorkerControl:
         if action not in handlers:
             raise ValueError("Unknown MemT control action")
         instance = envelope.get("instance")
-        if instance is not None and action not in MIGRATION_ACTIONS | {"create"}:
+        if (
+            instance is not None
+            and not coordinated_admission(envelope)
+            and action not in MIGRATION_ACTIONS | {"create"}
+        ):
             session = envelope["session"]
             if action != "close" or self.sessions.contains(session):
                 self.sessions.require(session, instance)
@@ -145,14 +151,103 @@ class WorkerControl:
 
     def _begin(self, envelope):
         session = envelope["session"]
-        self.sessions.begin(session, envelope["transaction"])
+        transaction = envelope["transaction"]
+        return self._with_gpu_capacity(
+            envelope, lambda: self.sessions.begin(session, transaction)
+        )
 
     def _prepare(self, envelope):
-        self.sessions.prepare(
-            envelope["request_id"],
-            envelope.get("transaction"),
-            receipt=envelope.get("receipt"),
+        return self._with_gpu_capacity(
+            envelope,
+            lambda: self.sessions.prepare(
+                envelope["request_id"],
+                envelope.get("transaction"),
+                receipt=envelope.get("receipt"),
+            ),
         )
+
+    def _with_gpu_capacity(self, envelope, operation):
+        if not coordinated_admission(envelope):
+            return operation()
+
+        residency = self.sessions.residency
+        session = envelope["session"]
+        instance = envelope.get("instance")
+        admission_id = envelope["admission_id"]
+        if not isinstance(admission_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,128}", admission_id
+        ):
+            raise ValueError("Invalid MemT admission_id")
+        if residency is None or residency.eviction is None:
+            raise SessionError("Coordinated MemT admission requires automatic eviction")
+        from sglang.srt.memory.runtime.residency import MigrationPending
+
+        residency._check_topology(self.scheduler)
+        begin = envelope["action"] == "begin"
+        stream = getattr(self.scheduler, "forward_stream", None)
+
+        def inspect():
+            self.sessions.require(session, instance)
+            placement = residency.admission_state(session)
+            if begin:
+                needed = self.sessions.needs_begin(session, envelope["transaction"])
+            else:
+                request = MemoryRequest.from_rid(envelope["request_id"])
+                if request.session != session or request.operation != "query":
+                    raise ValueError("Coordinated prepare requires the addressed Query")
+                if self.sessions.has_active_request(session):
+                    raise SessionError("Session has an active request")
+                needed = True
+            if stream is not None:
+                stream.synchronize()
+            return needed, placement, self.sessions.pool.has_published_capacity()
+
+        votes = residency._vote(self.scheduler, inspect)
+        needed, placement, _ = votes[0]
+        if any(vote[:2] != (needed, placement) for vote in votes):
+            raise MigrationPending("TP ranks disagree on MemT admission preconditions")
+        if needed and placement == "dram_resident":
+            self._run_migration(
+                {**envelope, "action": "ensure_gpu"}, admission_id, None
+            )
+        elif (
+            needed and placement == "unallocated" and not all(vote[2] for vote in votes)
+        ):
+            residency.make_gpu_room(
+                self.scheduler, session, admission_id, instance=instance
+            )
+
+        def admit():
+            try:
+                return operation()
+            finally:
+                if stream is not None:
+                    try:
+                        stream.synchronize()
+                    except RuntimeError as error:
+                        raise MigrationPending(
+                            "MemT admission synchronization failed"
+                        ) from error
+
+        def undo_admission():
+            if begin:
+                if session in self.sessions.transactions:
+                    self.sessions.abort(session, envelope["transaction"])
+            else:
+                self._retire(session, envelope["request_id"])
+            if placement == "unallocated":
+                self.sessions.pool.release(session)
+
+        # No other scheduler message runs between freeing capacity and pinning
+        # the Published slot (or opening the transaction) on any TP rank.
+        try:
+            residency._vote(self.scheduler, admit)
+        except MigrationPending:
+            raise
+        except (SessionError, ValueError):
+            if needed:
+                residency._vote(self.scheduler, undo_admission, pending=True)
+            raise
 
     def _retire(self, session, rid=None):
         ids = self.sessions.fence(session, rid)

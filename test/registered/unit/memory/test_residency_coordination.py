@@ -360,6 +360,75 @@ def _tp_auto_eviction(rank, group):
     assert residency.host.used_slots() == 1
 
 
+def _tp_atomic_admission(rank, group):
+    from sglang.srt.memory.control import execute_control
+    from sglang.srt.memory.runtime.residency import ResidencyManager
+    from sglang.srt.memory.runtime.state import StatePool
+    from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
+
+    pool = StatePool(
+        {0: (3,)},
+        max_sessions_per_rank=3,
+        max_inflight_commits_per_rank=1,
+        max_gpu_published_slots=1,
+        device="cpu",
+    )
+    sessions = WorkerSessions(pool)
+    residency = ResidencyManager(sessions, 24)
+    sessions.residency = residency
+    runtime = SimpleNamespace(worker_sessions=sessions, kv_sessions=set())
+    scheduler = SimpleNamespace(
+        ps=SimpleNamespace(attn_tp_size=2),
+        attn_tp_cpu_group=group,
+        tp_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(model=SimpleNamespace(memt_runtime=runtime))
+        ),
+    )
+    for session in ("victim", "requester", "competitor"):
+        sessions.create(session, instance=session)
+    pool.ensure("victim")
+
+    def prepare(session, operation):
+        return execute_control(
+            scheduler,
+            {
+                "action": "prepare",
+                "session": session,
+                "instance": session,
+                "request_id": f"memt|{session}|query|{operation}",
+                "admission_id": operation,
+            },
+        )
+
+    original = sessions.prepare
+
+    def fail_locally(*args, **kwargs):
+        raise SessionError("local Prepare failed")
+
+    if rank == 1:
+        sessions.prepare = fail_locally
+    with pytest.raises(SessionError, match="local Prepare failed"):
+        prepare("requester", "first")
+    sessions.prepare = original
+
+    assert residency.state("victim") == "dram_resident"
+    assert residency.state("requester") == "unallocated"
+    assert not sessions.requests and not sessions.retiring
+    prepare("requester", "second")
+    assert set(pool.sessions) == {"requester"}
+    assert "memt|requester|query|second" in sessions.requests
+    with pytest.raises(SessionError, match="No idle"):
+        prepare("competitor", "third")
+    assert set(pool.sessions) == {"requester"}
+    assert residency.eviction.audit()["evicted"] == 1
+
+
+def test_two_rank_atomic_admission_releases_partial_prepares(monkeypatch):
+    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "24")
+    monkeypatch.setenv("MEMT_AUTO_EVICT", "1")
+    _simulate_two_ranks(monkeypatch, _tp_atomic_admission)
+
+
 def test_two_rank_auto_eviction_requires_a_common_victim(monkeypatch):
     monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "24")
     monkeypatch.setenv("MEMT_AUTO_EVICT", "1")
@@ -371,10 +440,12 @@ def test_two_rank_auto_eviction_requires_a_common_victim(monkeypatch):
     reason="opt-in integration test requires local TCP sockets and Linux fork",
 )
 @pytest.mark.parametrize(
-    "case", [_tp_migration, _tp_auto_eviction], ids=["migration", "pr4_lru"]
+    "case",
+    [_tp_migration, _tp_auto_eviction, _tp_atomic_admission],
+    ids=["migration", "pr4_lru", "pr4_atomic"],
 )
 def test_two_rank_gloo_acceptance(tmp_path, monkeypatch, case):
-    if case is _tp_auto_eviction:
+    if case in (_tp_auto_eviction, _tp_atomic_admission):
         monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "24")
         monkeypatch.setenv("MEMT_AUTO_EVICT", "1")
     torch = pytest.importorskip("torch")

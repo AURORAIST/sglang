@@ -71,7 +71,9 @@ class SessionMemory:
 
     @property
     def retain_kv(self) -> bool:
-        return bool(getattr(self.scheduler.server_args, "enable_streaming_session", False))
+        return bool(
+            getattr(self.scheduler.server_args, "enable_streaming_session", False)
+        )
 
     # -- session lifecycle --
 
@@ -375,6 +377,20 @@ class SessionMemory:
         self.versions.setdefault(session_id, 0)
         self.published.setdefault(session_id, 0)
         self._stamp_version(session_id, self.published[session_id])
+
+    def can_evict(self, session_id: str) -> bool:
+        return all(
+            session_id not in pending
+            for pending in (
+                self.pending_commit,
+                self.publishing,
+                self.invalidation_pending,
+                self._closing,
+            )
+        )
+
+    def get_published_version(self, session_id: str) -> int:
+        return self.published.get(session_id, 0)
 
     def audit(self) -> dict:
         """Read-only per-session accounting for acceptance tests."""

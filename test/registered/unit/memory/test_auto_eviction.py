@@ -56,7 +56,14 @@ def test_query_pressure_evicts_lru_and_cached_cold_session_restores(monkeypatch)
         async def call(self, rank, action, session, **payload):
             assert rank == 0
             calls.append((session, action))
-            return worker_call(session, action, **payload)
+            result = worker_call(session, action, **payload)
+            if action == "prepare" and session == "c":
+                # This control arrives as soon as the original call yields.
+                # Had release and Prepare been separate, it could take C's slot.
+                with pytest.raises(PublishedCapacityError):
+                    worker_call("d", "prepare", request_id="memt|d|query|race")
+                assert payload["request_id"] in sessions.requests
+            return result
 
     async def scenario():
         service = SessionService(
@@ -86,6 +93,7 @@ def test_query_pressure_evicts_lru_and_cached_cold_session_restores(monkeypatch)
                     "sampling_params": {"max_new_tokens": 1},
                 }
             )
+            sessions.note_request_access(internal.rid)
             await service.finish(request, internal, state, success=True)
 
         await query("a")
@@ -116,6 +124,7 @@ def test_query_pressure_evicts_lru_and_cached_cold_session_restores(monkeypatch)
         assert set(pool.sessions) == {"b", "d"}
         assert sessions.residency.state("c") == "dram_resident"
         assert sessions.transactions["d"].handle.role == "candidate"
+        assert not any(action in {"make_gpu_room", "ensure_gpu"} for _, action in calls)
 
     asyncio.run(scenario())
 
@@ -169,3 +178,74 @@ def test_automatic_eviction_is_opt_in(monkeypatch):
     with pytest.raises(SessionError, match="disabled"):
         call("b", "make_gpu_room", migration_id="disabled")
     assert set(sessions.pool.sessions) == {"a"}
+
+
+def test_lru_orders_only_eligible_sessions_and_removes_closed_entries():
+    from sglang.srt.memory.runtime.policy import LRUPolicy
+
+    policy = LRUPolicy()
+    for session in ("a", "b", "c"):
+        policy.on_create(session)
+    policy.on_access("a")
+    policy.on_access("c")
+    assert policy.order_candidates(["c", "b", "a"]) == ["b", "a", "c"]
+    assert policy.order_candidates(["c", "a"]) == ["a", "c"]
+    policy.on_close("b")
+    policy.on_create("d")
+    policy.on_create("b")
+    assert policy.order_candidates(["b", "d", "c", "a"]) == ["d", "b", "a", "c"]
+
+
+def test_restore_and_unexecuted_prepare_do_not_touch_lru(monkeypatch):
+    sessions, call = _worker(monkeypatch)
+    for session in ("a", "b", "c"):
+        call(session, "create")
+    for session in ("a", "b"):
+        rid = f"memt|{session}|query|first"
+        call(session, "prepare", request_id=rid)
+        sessions.note_request_access(rid)
+        call(session, "fence", request_id=rid)
+
+    call("a", "evict", migration_id="out")
+    call("a", "restore", migration_id="back")
+    rid = "memt|a|query|cancelled"
+    call("a", "prepare", request_id=rid)
+    call("a", "fence", request_id=rid)
+    call("c", "begin", transaction="turn", admission_id="begin-c")
+    assert set(sessions.pool.sessions) == {"b", "c"}
+
+
+def test_successful_forward_updates_recency_only_once(monkeypatch):
+    from sglang.srt.memory.runtime.executor import MemoryRuntime
+
+    sessions, call = _worker(monkeypatch)
+    runtime = MemoryRuntime(sessions.pool)
+    runtime.worker_sessions = sessions
+    for session in ("a", "b"):
+        call(session, "create")
+    rid_a = "memt|a|query|first"
+    rid_b = "memt|b|query|first"
+    call("a", "prepare", request_id=rid_a)
+    call("b", "prepare", request_id=rid_b)
+    policy = sessions.residency.eviction.policy
+
+    def finish(rid, success=True):
+        runtime.plan = SimpleNamespace(
+            samples=[SimpleNamespace(request=sessions.requests[rid].request)]
+        )
+        runtime._layers = set(sessions.pool.storage)
+        runtime.finish(success=success)
+
+    finish(rid_b, success=False)
+    assert policy.order_candidates(["a", "b"]) == ["a", "b"]
+    finish(rid_a)
+    finish(rid_b)
+    finish(rid_a)
+    assert policy.order_candidates(["b", "a"]) == ["a", "b"]
+    call("a", "fence", request_id=rid_a)
+    call("b", "fence", request_id=rid_b)
+    call("a", "memory_read", enabled=False)
+    rid = "memt|a|query|masked"
+    call("a", "prepare", request_id=rid)
+    finish(rid)
+    assert policy.order_candidates(["a", "b"]) == ["a", "b"]

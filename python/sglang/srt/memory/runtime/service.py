@@ -12,7 +12,6 @@ from sglang.srt.memory.protocol import (
     SNAPSHOT_FORMAT,
     CapacityError,
     MemoryRequest,
-    PublishedCapacityError,
     ReceiptStatus,
     RestoreRequired,
     SessionError,
@@ -506,20 +505,26 @@ class SessionService:
     async def _allocate_request(
         self, state, action, session, *, can_restore, **payload
     ):
-        restored = made_room = False
-        while True:
+        if self.auto_eviction and can_restore:
+            admission_id = uuid4().hex
             try:
-                return await self._call(state, action, session, **payload)
-            except RestoreRequired:
-                if not can_restore or restored:
-                    raise
-                restored = True
-                await self._migrate(state, session, "ensure_gpu", uuid4().hex)
-            except PublishedCapacityError:
-                if not self.auto_eviction or made_room:
-                    raise
-                made_room = True
-                await self._migrate(state, session, "make_gpu_room", uuid4().hex)
+                return await self._call(
+                    state, action, session, admission_id=admission_id, **payload
+                )
+            except (SessionError, ValueError):
+                raise
+            except BaseException:
+                # Reconcile a pending eviction/restore without replaying the
+                # original Prepare or Begin after the caller has gone away.
+                state.migration = ("ensure_gpu", admission_id, None)
+                raise
+        try:
+            return await self._call(state, action, session, **payload)
+        except RestoreRequired:
+            if not can_restore:
+                raise
+            await self._migrate(state, session, "ensure_gpu", uuid4().hex)
+            return await self._call(state, action, session, **payload)
 
     async def _ensure_gpu(self, session, state):
         try:
@@ -534,6 +539,7 @@ class SessionService:
         token = payload.get("memt_lease")
         automatic_restore = (
             self.host_residency
+            and not self.auto_eviction
             and request.operation == "query"
             and self._state(request.session).gpu_ready is False
         )

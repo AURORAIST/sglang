@@ -34,10 +34,12 @@ class MemoryRuntime:
             raise SessionError("Previous step has not finished")
         batch = copy(forward_batch)
         batch.rids = [
-            rid
-            if rid in self.worker_sessions.requests
-            and not self.worker_sessions.requests[rid].complete
-            else "retired"
+            (
+                rid
+                if rid in self.worker_sessions.requests
+                and not self.worker_sessions.requests[rid].complete
+                else "retired"
+            )
             for rid in (forward_batch.rids or [])
         ]
         plan = StepPlan.from_batch(batch)
@@ -206,6 +208,10 @@ class MemoryRuntime:
                         sample.request.rid,
                         sample.stop - sample.start,
                     )
+            residency = self.worker_sessions.residency
+            if residency is not None and residency.eviction is not None:
+                for sample in self.plan.samples:
+                    self.worker_sessions.note_request_access(sample.request.rid)
         finally:
             self.plan = None
             self._layers.clear()

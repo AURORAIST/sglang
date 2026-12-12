@@ -94,3 +94,10 @@ def auto_eviction_enabled():
     if mode not in {"0", "1"}:
         raise ValueError("MEMT_AUTO_EVICT must be 0 or 1")
     return mode == "1" and host_capacity_bytes() > 0
+
+
+def coordinated_admission(envelope):
+    return (
+        envelope.get("action") in {"begin", "prepare"}
+        and envelope.get("admission_id") is not None
+    )
