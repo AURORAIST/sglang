@@ -389,3 +389,43 @@ def test_two_rank_gloo_acceptance(tmp_path, monkeypatch, case):
         nprocs=2,
         start_method="fork",
     )
+
+
+def test_audit_keeps_each_tp_rank_slot_and_lease_snapshot(monkeypatch):
+    import json
+
+    from sglang.srt.managers import io_struct
+    from sglang.srt.memory import control
+
+    torch = pytest.importorskip("torch")
+    local_slots = {
+        "gpu_used": 2,
+        "host_used": 1,
+        "active_leases": 0,
+        "retiring_leases": 0,
+    }
+    peer_slots = {**local_slots, "retiring_leases": 1}
+    scheduler = SimpleNamespace(
+        ps=SimpleNamespace(dp_rank=0, attn_tp_size=2), attn_tp_cpu_group=object()
+    )
+
+    def gather(values, result, *, group):
+        assert group is scheduler.attn_tp_cpu_group
+        values[:] = [result, {**result, "result": {"memt_slots": peer_slots}}]
+
+    monkeypatch.setattr(
+        io_struct, "GetInternalStateReqOutput", SimpleNamespace, raising=False
+    )
+    monkeypatch.setattr(
+        control, "audit_state", lambda scheduler: {"memt_slots": local_slots}
+    )
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    message = SimpleNamespace(
+        rid=control.AUDIT_PREFIX + json.dumps({"action": "audit", "rank": 0})
+    )
+    result = control.dispatch_control(scheduler, message).internal_state["result"]
+    assert result["memt_slots"] == local_slots
+    assert result["tp_memt_slots"] == [
+        {"tp_rank": 0, **local_slots},
+        {"tp_rank": 1, **peer_slots},
+    ]

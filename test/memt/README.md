@@ -54,3 +54,23 @@ large enough for two complete Published states per worker. The fixture
 enables automatic eviction and limits GPU residency to two Published slots.
 It verifies the selected LRU victim, automatic recovery on Query, Published
 version and tensor equality, greedy output equality, and final resource counts.
+
+### PR4 mixed trace on CUDA
+
+Configure at least five logical Sessions, a Host budget that fits at least four
+complete Published states per worker, and a model that supports TP=2. The
+fixture sets the Published GPU limit to two. Run the single-GPU case first and
+advance to TP=2 after it passes:
+
+```sh
+MEMT_ACCEPTANCE_PR4=1 pytest -q 'test/memt/test_memt_residency.py::test_pr4_mixed_hot_cold_trace[gpu1]'
+MEMT_ACCEPTANCE_PR4=1 pytest -q 'test/memt/test_memt_residency.py::test_pr4_mixed_hot_cold_trace[tp2]'
+```
+
+The trace checks its expected LRU resident set and eviction counters after
+every operation. It compares greedy token IDs and Published versions with
+each Session's baseline, and checks the exact snapshot tensor bytes after
+cold restores. The snapshot exporter returns TP rank 0's state. The audit
+checks GPU and Host occupancy and active and retiring leases independently on
+every TP rank, during the trace and after closing all Sessions. A skipped case
+does not satisfy the CUDA acceptance gate.

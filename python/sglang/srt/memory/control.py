@@ -181,6 +181,7 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
         return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
     if envelope["rank"] == rank:
+        audit_slots = is_audit_rid(rid) and envelope.get("action") == "audit"
         if is_audit_rid(rid):
             try:
                 result["result"] = _run_audit(scheduler, envelope)
@@ -190,6 +191,7 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                 )
         else:
             _run_control(scheduler, envelope, result)
+        values = [result]
         if (
             scheduler.ps.attn_tp_size > 1
             and envelope.get("action") not in MIGRATION_ACTIONS
@@ -233,6 +235,21 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                         "error": "MemT TP request retirement is incomplete",
                         "error_type": "MigrationPending",
                     }
+        if (
+            audit_slots
+            and result["ok"]
+            and all("memt_slots" in value["result"] for value in values)
+        ):
+            result = {
+                **result,
+                "result": {
+                    **result["result"],
+                    "tp_memt_slots": [
+                        {"tp_rank": tp_rank, **value["result"]["memt_slots"]}
+                        for tp_rank, value in enumerate(values)
+                    ],
+                },
+            }
     return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
 

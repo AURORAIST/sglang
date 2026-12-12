@@ -2,6 +2,7 @@
 
 import os
 from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -62,7 +63,7 @@ def _migrate(client, session, action, version):
         )
 
 
-def _snapshot(server, client, session):
+def _snapshot(server, client, session, *, remove=False):
     from safetensors.torch import load_file
 
     with client.lease(session) as lease:
@@ -70,9 +71,12 @@ def _snapshot(server, client, session):
             session, "export", lease=lease, encoding=MEMORY_ENCODING
         )
     assert result["has_memory"] is True
-    return load_file(
-        str(Path(server.log_path).parent / "state" / result["snapshot_id"])
-    )
+    path = Path(server.log_path).parent / "state" / result["snapshot_id"]
+    try:
+        return load_file(str(path))
+    finally:
+        if remove:
+            path.unlink()
 
 
 def _query(client, session, tokens):
@@ -224,3 +228,101 @@ def test_pr4_capacity_pressure_evicts_lru_and_restores_published_state(pr4_serve
     _assert_quiescent(final)
     for name in ("gpu_used", "host_used"):
         assert final["memt_slots"][name] == before[name]
+
+
+def _state_fingerprint(server, client, session):
+    tensors = _snapshot(server, client, session, remove=True)
+    assert tensors
+    return {
+        layer: (
+            tuple(value.shape),
+            str(value.dtype),
+            sha256(memoryview(value.contiguous().numpy()).cast("B")).hexdigest(),
+        )
+        for layer, value in tensors.items()
+    }
+
+
+def test_pr4_mixed_hot_cold_trace(pr4_server):
+    from sglang.srt.memory.client import NativeClient
+
+    client = NativeClient(pr4_server.base_url)
+    tp_size = int(
+        pr4_server.process.args[pr4_server.process.args.index("--tp-size") + 1]
+    )
+    baseline = audit(pr4_server)["tp_memt_slots"]
+    assert [rank["tp_rank"] for rank in baseline] == list(range(tp_size))
+    assert all(not rank["published"] for rank in baseline)
+    hot = []
+    expected_evictions = 0
+
+    def touch(session):
+        nonlocal expected_evictions
+        if session in hot:
+            hot.remove(session)
+        elif len(hot) == 2:
+            hot.pop(0)
+            expected_evictions += 1
+        hot.append(session)
+
+    def check(seeded):
+        observed = audit(pr4_server)["tp_memt_slots"]
+        assert [rank["tp_rank"] for rank in observed] == list(range(tp_size))
+        for initial, rank in zip(baseline, observed, strict=True):
+            assert set(rank["published"]) == set(hot), rank
+            assert rank["gpu_used"] == initial["gpu_used"] + len(hot), rank
+            assert rank["host_used"] == initial["host_used"] + seeded - len(hot), rank
+            for key in ("active_leases", "retiring_leases"):
+                assert rank[key] == initial[key] == 0, rank
+            policy = rank["auto_eviction"]
+            assert (
+                policy["selected"] - initial["auto_eviction"]["selected"]
+                == expected_evictions
+            )
+            assert (
+                policy["evicted"] - initial["auto_eviction"]["evicted"]
+                == expected_evictions
+            )
+            for key in ("failed", "no_common_victim", "replay_disagreement"):
+                assert policy[key] == initial["auto_eviction"][key], rank
+
+    inputs = [72, 105, 85]
+    with ExitStack() as cleanup:
+        sessions = {}
+        for index, label in enumerate("ABCDE"):
+            session = client.create_session()
+            cleanup.callback(client.close, session)
+            client.commit(session, [41, 79, 132, 101 + index])
+            sessions[label] = (
+                session,
+                status(client, session)["published_version"],
+                _query(client, session, inputs),
+                _state_fingerprint(pr4_server, client, session),
+            )
+            touch(session)
+            check(len(sessions))
+
+        # A/C are frequently reused, B/D are cold, and E returns intermittently.
+        for label in "ACACBACADCAECACBDAC":
+            session, version, tokens, fingerprint = sessions[label]
+            was_cold = session not in hot
+            assert _query(client, session, inputs) == tokens, label
+            touch(session)
+            check(len(sessions))
+            assert status(client, session)["published_version"] == version
+            if was_cold:
+                assert (
+                    _state_fingerprint(pr4_server, client, session) == fingerprint
+                ), label
+
+    final = audit(pr4_server)["tp_memt_slots"]
+    assert [rank["tp_rank"] for rank in final] == list(range(tp_size))
+    for initial, rank in zip(baseline, final, strict=True):
+        for key in (
+            "gpu_used",
+            "host_used",
+            "active_leases",
+            "retiring_leases",
+            "published",
+        ):
+            assert rank[key] == initial[key], rank
