@@ -266,10 +266,14 @@ class SessionMemory:
             return AbortReq(
                 rid=rid, abort_message="The session is publishing its memory state"
             )
-        if request.session in self.pending_commit:
+        if request.session in self.pending_commit and request.operation != "commit":
             # Request finish is not turn completion: the candidate is committed
             # to its transaction but not published, so the session's readable
-            # state is still the previous one.
+            # state is still the previous one. A read has to wait for the
+            # publish; a further write only extends the candidate that the
+            # publish will expose, and the worker still checks that the
+            # transaction is open. Gating writes here too would make a commit
+            # of several segments fail on its second segment.
             return AbortReq(
                 rid=rid,
                 abort_message="The session has a commit that is not published yet",
