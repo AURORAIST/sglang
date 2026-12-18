@@ -1,0 +1,33 @@
+{
+  "model_dir": "/home/lxy/infra/1211/models/MemT-1.0-Nano",
+  "tp": 1,
+  "rows": [
+    {
+      "dtype": "bfloat16",
+      "bytes_per_token": 20480,
+      "kib_per_token": 20.0,
+      "mib_per_4k": 80.0,
+      "tokens_per_gib": 52428,
+      "tokens_for_hbm": 52428,
+      "session_equivalent_tokens": 3656.0
+    },
+    {
+      "dtype": "float16",
+      "bytes_per_token": 20480,
+      "kib_per_token": 20.0,
+      "mib_per_4k": 80.0,
+      "tokens_per_gib": 52428,
+      "tokens_for_hbm": 52428,
+      "session_equivalent_tokens": 3656.0
+    },
+    {
+      "dtype": "fp8_e4m3",
+      "bytes_per_token": 10240,
+      "kib_per_token": 10.0,
+      "mib_per_4k": 40.0,
+      "tokens_per_gib": 104857,
+      "tokens_for_hbm": 104857,
+      "session_equivalent_tokens": 7312.0
+    }
+  ]
+}

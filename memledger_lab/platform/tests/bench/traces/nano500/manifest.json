@@ -1,0 +1,50 @@
+{
+  "dataset": "allenai/WildChat-1M",
+  "revision": "f12f35c1a0a6084770f68fa40a6167d36b1984e1",
+  "shards": [
+    "train-00000-of-00014.parquet",
+    "train-00001-of-00014.parquet",
+    "train-00002-of-00014.parquet",
+    "train-00003-of-00014.parquet",
+    "train-00004-of-00014.parquet",
+    "train-00005-of-00014.parquet",
+    "train-00006-of-00014.parquet",
+    "train-00007-of-00014.parquet",
+    "train-00008-of-00014.parquet",
+    "train-00009-of-00014.parquet",
+    "train-00010-of-00014.parquet",
+    "train-00011-of-00014.parquet",
+    "train-00012-of-00014.parquet",
+    "train-00013-of-00014.parquet"
+  ],
+  "tokenizer": {
+    "tokenizer.json": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "chat_template.jinja": "d6cc1c4e994066e9ce723ae10625584cd801f859ff8c85e03d80f012f7ebc2af"
+  },
+  "parameters": {
+    "count": 500,
+    "seed": 1211,
+    "min_turns": 3,
+    "max_turns": 10,
+    "max_turn_tokens": 8192,
+    "cases": 160
+  },
+  "turn_end": [
+    248046,
+    198
+  ],
+  "buckets": {
+    "long-deep": 27,
+    "medium-multi": 113,
+    "short-deep": 114,
+    "short-multi": 113,
+    "medium-deep": 114,
+    "long-multi": 19
+  },
+  "tokens": 1634548,
+  "hashes": {
+    "corpus.jsonl": "d27de953f326eaffb8c1fe9fecf4fe61bca150627dbdb368100ead6a821f33ee",
+    "quality.jsonl": "67ecc2afef47ff6306e379acbf622170acb4405386bdf49a05cb3fe907d4a6fd",
+    "probe.json": "29c8839622c53592da0485d14327efd0dc73412ff829a35045186d1856d6e159"
+  }
+}

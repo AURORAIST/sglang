@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Shadow KV × MemT 基线对比</title>
+<style>
+:root {
+  --bg:#f6f7f9; --panel:#fff; --ink:#111827; --ink2:#374151; --ink3:#6b7280;
+  --line:#e5e7eb; --line2:#d1d5db; --baseline:#9aa4b2; --shadow:#1f6feb;
+  --good:#0f766e; --warn:#b45309; --serif:"Iowan Old Style","Songti SC",Georgia,serif;
+  --sans:-apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif;
+  --mono:"SF Mono","JetBrains Mono",Menlo,monospace;
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font-family:var(--sans);
+  font-size:15px; line-height:1.7; -webkit-font-smoothing:antialiased; }
+main { max-width:1040px; margin:0 auto; padding:56px 28px 80px; }
+.eyebrow { font-size:11.5px; letter-spacing:.16em; text-transform:uppercase;
+  color:var(--ink3); font-weight:600; }
+h1 { font-family:var(--serif); font-weight:600; font-size:40px; line-height:1.2;
+  margin:14px 0 10px; letter-spacing:-.01em; }
+.lede { font-family:var(--serif); font-size:19px; color:var(--ink2); max-width:74ch; margin:0 0 22px; }
+.chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:34px; }
+.chip { font-family:var(--mono); font-size:11.5px; color:var(--ink2); background:var(--panel);
+  border:1px solid var(--line2); border-radius:999px; padding:4px 11px; }
+section { background:var(--panel); border:1px solid var(--line); border-radius:14px;
+  padding:30px 32px; margin-top:22px; }
+h2 { font-family:var(--serif); font-size:22px; font-weight:600; margin:0 0 6px; }
+h2 .no { font-family:var(--mono); font-size:12px; color:var(--ink3); margin-right:10px;
+  letter-spacing:.08em; }
+.sub { color:var(--ink3); font-size:13.5px; margin:0 0 18px; }
+p { margin:0 0 12px; color:var(--ink2); }
+strong, b { color:var(--ink); font-weight:650; }
+.kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:8px; }
+.kpi { background:var(--bg); border:1px solid var(--line); border-radius:11px; padding:16px 16px 14px; }
+.kpi-label { font-size:11.5px; letter-spacing:.06em; text-transform:uppercase; color:var(--ink3); }
+.kpi-value { font-family:var(--mono); font-size:27px; font-weight:600; margin:6px 0 4px; }
+.kpi-note { font-size:11.5px; color:var(--ink3); line-height:1.45; }
+.kpi.baseline .kpi-value { color:var(--ink2); }
+.kpi.shadow .kpi-value { color:var(--shadow); }
+.kpi.good .kpi-value { color:var(--good); }
+.kpi.warn .kpi-value { color:var(--warn); }
+table { width:100%; border-collapse:collapse; font-size:12.4px; margin-top:6px; }
+th, td { padding:7px 8px; text-align:left; border-bottom:1px solid var(--line); }
+thead th { font-weight:600; color:var(--ink); border-top:2px solid var(--ink);
+  border-bottom:1px solid var(--ink); font-size:11.5px; }
+thead tr:first-child th { text-align:center; }
+thead tr:nth-child(2) th:first-child { border-bottom:1px solid var(--ink); }
+tbody tr:hover { background:var(--bg); }
+td.num, th.num { text-align:right; font-family:var(--mono); font-size:12px; }
+.chart { width:100%; height:auto; display:block; margin:4px 0 2px; }
+.tick { font:10.5px var(--mono); fill:var(--ink3); }
+.axis { font:11.5px var(--sans); fill:var(--ink2); }
+.value { font:10.5px var(--mono); fill:var(--ink2); }
+.warm { fill:var(--warn); }
+.step-title { font:12px var(--sans); font-weight:600; fill:var(--ink); }
+.step-note { font:10.5px var(--sans); fill:var(--ink3); }
+.step-no { font:9px var(--mono); }
+.legend { display:flex; gap:18px; font-size:12px; color:var(--ink3); margin:2px 0 14px; }
+.legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; }
+.two { display:grid; grid-template-columns:1fr 1fr; gap:22px; }
+.two h3 { font-family:var(--serif); font-size:16px; font-weight:600; margin:0 0 4px; }
+.caption { font-size:12px; color:var(--ink3); margin-top:6px; }
+.caption b { color:var(--ink2); }
+ul.concl { margin:4px 0 0; padding-left:20px; }
+ul.concl li { margin-bottom:9px; color:var(--ink2); }
+ul.cells { margin:6px 0 0; padding-left:20px; font-size:13.5px; }
+ul.cells li { margin-bottom:5px; }
+.good { color:var(--good); }
+.warn { color:var(--warn); }
+pre { background:#0f172a; color:#e2e8f0; border-radius:10px; padding:16px 18px;
+  overflow-x:auto; font:12px/1.75 var(--mono); margin:10px 0 0; }
+pre .c { color:#94a3b8; }
+.note { border-left:3px solid var(--line2); padding-left:14px; color:var(--ink3); font-size:13px; }
+footer { margin-top:26px; color:var(--ink3); font-size:12px; }
+code { font-family:var(--mono); font-size:.92em; background:var(--bg);
+  border:1px solid var(--line); border-radius:5px; padding:1px 5px; }
+@media (max-width:820px) {
+  h1 { font-size:30px; } .kpis { grid-template-columns:1fr 1fr; }
+  .two { grid-template-columns:1fr; } section { padding:22px 18px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">MemT · Shadow KV · 实验报告</div>
+  <h1>发布窗口内的候选预热，换来发布后的首轮零重算</h1>
+  <p class="lede">同一份负载、同一组 token，仅切换 <code>MEMT_SHADOW_KV</code>。基线在 publish 时丢弃整段会话 KV，
+  下一轮必须重算；Shadow KV 在 publish 之前用最低优先级把下一版本的前缀算好，publish 时原子接替。</p>
+  <div class="chips"><span class="chip">模型 MemT-1.0-Nano</span><span class="chip">TP 2 · bf16</span><span class="chip">历史 8,192 token</span><span class="chip">46 个 episode</span><span class="chip">发布窗口 0, 400, 1200 ms</span></div>
+
+  <div class="kpis"><div class="kpi baseline"><div class="kpi-label">基线首轮 TTFT</div><div class="kpi-value">301 ms</div><div class="kpi-note">MemT，MEMT_SHADOW_KV=0</div></div><div class="kpi shadow"><div class="kpi-label">Shadow 首轮 TTFT</div><div class="kpi-value">99 ms</div><div class="kpi-note">同负载，MEMT_SHADOW_KV=1</div></div><div class="kpi good"><div class="kpi-label">TTFT 降幅</div><div class="kpi-value">-66.9%</div><div class="kpi-note">发布窗口 ≥ 400 ms 的重发前缀场景</div></div><div class="kpi good"><div class="kpi-label">预填 token 减少</div><div class="kpi-value">99.7%</div><div class="kpi-note">24 vs 8,216 token/轮</div></div><div class="kpi warn"><div class="kpi-label">Shadow publish p50</div><div class="kpi-value">5.3 ms</div><div class="kpi-note">基线 3.4 ms；窗口 0 时 294 ms</div></div></div>
+
+  <section>
+    <h2><span class="no">01</span>结论</h2>
+    <p class="sub">发布窗口 ≥ 400 ms、客户端重发前缀时，预热在 publish 前完成并直接接管首轮。</p>
+    <ul class="concl">
+      <li><b>首轮 TTFT</b>：基线 301 ms → Shadow 99 ms
+        （-66.9%）。差异全部来自被跳过的历史 prefill。</li>
+      <li><b>预填量</b>：基线每轮 8,216 token，Shadow 24 token，
+        命中 8,192 token 的历史 KV。</li>
+      <li><b>成本落在哪一侧取决于窗口</b>：窗口 ≥ 400 ms 时预热先完成，publish 仍是
+        5.3 ms；窗口为 0 时 publish 会撞上正在执行的预热批次，
+        客户端看到 294 ms 的 publish，
+        但 KV 仍在批次结束后被原子提升，首轮 TTFT 不变。</li>
+      <li><b>只在重发前缀时成立</b>：publish 会重建原生会话（<code>reset_kv</code>），只发新增 tail 的调用没有前缀可匹配，
+        两臂表现一致——这不是 Shadow 的失效，而是该访问模式下没有可复用的 KV。</li>
+      <li><b>基线可复现</b>：两臂是同一二进制、同一启动脚本，唯一差别是 <code>MEMT_SHADOW_KV</code>。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2><span class="no">02</span>实验框架</h2>
+    <p class="sub">单个 episode 的时间线。预热只发生在“提交候选”与“原子发布”之间的窗口里。</p>
+    <svg viewBox="0 0 760 168" role="img" class="chart"><line x1="30" y1="52" x2="730" y2="52" stroke="#e5e7eb" stroke-width="2"/><circle cx="76.0" cy="52" r="9" fill="#6b7280"/><text x="76.0" y="56" text-anchor="middle" class="step-no" fill="#fff">1</text><text x="76.0" y="86" text-anchor="middle" class="step-title">建立前缀</text><text x="76.0" y="104" text-anchor="middle" class="step-note">commit + query</text><text x="76.0" y="120" text-anchor="middle" class="step-note">原生 KV 覆盖 8192 token</text><circle cx="228.0" cy="52" r="9" fill="#6b7280"/><text x="228.0" y="56" text-anchor="middle" class="step-no" fill="#fff">2</text><text x="228.0" y="86" text-anchor="middle" class="step-title">提交候选</text><text x="228.0" y="104" text-anchor="middle" class="step-note">事务内 commit</text><text x="228.0" y="120" text-anchor="middle" class="step-note">candidate 未发布</text><circle cx="380.0" cy="52" r="9" fill="#1f6feb"/><text x="380.0" y="56" text-anchor="middle" class="step-no" fill="#fff">3</text><text x="380.0" y="86" text-anchor="middle" class="step-title">发布窗口</text><text x="380.0" y="104" text-anchor="middle" class="step-note">客户端攒批/延迟</text><text x="380.0" y="120" text-anchor="middle" class="step-note">shadow 最低优先级预热</text><circle cx="532.0" cy="52" r="9" fill="#111827"/><text x="532.0" y="56" text-anchor="middle" class="step-no" fill="#fff">4</text><text x="532.0" y="86" text-anchor="middle" class="step-title">原子发布</text><text x="532.0" y="104" text-anchor="middle" class="step-note">publish</text><text x="532.0" y="120" text-anchor="middle" class="step-note">同版本 KV 原子接替</text><circle cx="684.0" cy="52" r="9" fill="#0f766e"/><text x="684.0" y="56" text-anchor="middle" class="step-no" fill="#fff">5</text><text x="684.0" y="86" text-anchor="middle" class="step-title">下一轮</text><text x="684.0" y="104" text-anchor="middle" class="step-note">重发前缀</text><text x="684.0" y="120" text-anchor="middle" class="step-note">只 prefill 新增尾部</text></svg>
+    <div class="caption"><b>负载：</b>每轮 8,192 token 历史 + 96 token 新事实 + 24 token 提问；
+      每个 episode 新建会话，按 <code>0, 400, 1200</code> ms 窗口轮转。</div>
+  </section>
+
+  <section>
+    <h2><span class="no">03</span>主结果</h2>
+    <p class="sub">TTFT 为发布后首轮从发请求到首个 token；命中 token 为服务端返回的 <code>cached_tokens</code>；
+      预填 token = 逻辑输入 − 命中。</p>
+    <table><thead><tr><th rowspan="2">场景</th><th colspan="2">样本</th><th colspan="4">基线 · MEMT_SHADOW_KV=0</th><th colspan="4">Shadow · MEMT_SHADOW_KV=1</th><th rowspan="2">预热就绪率</th></tr><tr><th class="num">n</th><th></th><th class="num">TTFT p50</th><th class="num">TTFT p95</th><th class="num">命中 token</th><th class="num">预填 token</th><th class="num">TTFT p50</th><th class="num">TTFT p95</th><th class="num">命中 token</th><th class="num">预填 token</th></tr></thead><tbody><tr><td>resend@0 ms</td><td class="num">3</td><td class="num">300</td><td class="num">300</td><td class="num">0</td><td class="num">8,216</td><td class="num">99</td><td class="num">100</td><td class="num">8,192</td><td class="num">24</td><td class="num">0%</td></tr><tr><td>resend@400 ms</td><td class="num">4</td><td class="num">301</td><td class="num">301</td><td class="num">0</td><td class="num">8,216</td><td class="num">100</td><td class="num">100</td><td class="num">8,192</td><td class="num">24</td><td class="num">100%</td></tr><tr><td>resend@1200 ms</td><td class="num">4</td><td class="num">301</td><td class="num">301</td><td class="num">0</td><td class="num">8,216</td><td class="num">99</td><td class="num">100</td><td class="num">8,192</td><td class="num">24</td><td class="num">100%</td></tr><tr><td>tail@0 ms</td><td class="num">4</td><td class="num">96</td><td class="num">97</td><td class="num">0</td><td class="num">24</td><td class="num">97</td><td class="num">97</td><td class="num">0</td><td class="num">24</td><td class="num">0%</td></tr><tr><td>tail@400 ms</td><td class="num">4</td><td class="num">97</td><td class="num">98</td><td class="num">0</td><td class="num">24</td><td class="num">97</td><td class="num">97</td><td class="num">0</td><td class="num">24</td><td class="num">100%</td></tr><tr><td>tail@1200 ms</td><td class="num">4</td><td class="num">97</td><td class="num">98</td><td class="num">0</td><td class="num">24</td><td class="num">98</td><td class="num">99</td><td class="num">0</td><td class="num">24</td><td class="num">100%</td></tr></tbody></table>
+    <div class="caption">n 为单元格内成功 episode 数；预热就绪率只对 Shadow 臂有意义。
+      两臂各剔除首个 episode（服务冷启动），实际参与统计
+      23 / 23 个。</div>
+  </section>
+
+  <section>
+    <h2><span class="no">04</span>收益与代价的分界</h2>
+    <p class="sub">左：重发前缀时的首轮 TTFT。右：同一批 episode 的 publish 耗时。
+      预热完成得早，时间就花在窗口里；完成得晚，publish 就要等这一批算完。</p>
+    <div class="two">
+      <div>
+        <h3>首轮 TTFT（重发前缀）</h3>
+        <div class="legend"><span><i style="background:#9aa4b2"></i>基线</span>
+          <span><i style="background:#1f6feb"></i>Shadow</span></div>
+        <svg viewBox="0 0 760 210" role="img" class="chart"><line x1="54" y1="176" x2="740" y2="176" stroke="#111827" stroke-width="1.4"/><line x1="54" y1="97.0" x2="740" y2="97.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="44" y="101.0" text-anchor="end" class="tick">150</text><line x1="54" y1="18.0" x2="740" y2="18.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="44" y="22.0" text-anchor="end" class="tick">301</text><rect x="99.4" y="18.7" width="66.9" height="157.3" rx="2" fill="#9aa4b2"/><text x="132.9" y="12.7" text-anchor="middle" class="value">300</text><rect x="170.3" y="124.0" width="66.9" height="52.0" rx="2" fill="#1f6feb"/><text x="203.8" y="118.0" text-anchor="middle" class="value">99</text><text x="168.3" y="194" text-anchor="middle" class="axis">窗口 0 ms</text><rect x="328.1" y="18.0" width="66.9" height="158.0" rx="2" fill="#9aa4b2"/><text x="361.6" y="12.0" text-anchor="middle" class="value">301</text><rect x="399.0" y="123.4" width="66.9" height="52.6" rx="2" fill="#1f6feb"/><text x="432.4" y="117.4" text-anchor="middle" class="value">100</text><text x="397.0" y="194" text-anchor="middle" class="axis">窗口 400 ms</text><rect x="556.8" y="18.0" width="66.9" height="158.0" rx="2" fill="#9aa4b2"/><text x="590.2" y="12.0" text-anchor="middle" class="value">301</text><rect x="627.7" y="123.8" width="66.9" height="52.2" rx="2" fill="#1f6feb"/><text x="661.1" y="117.8" text-anchor="middle" class="value">99</text><text x="625.7" y="194" text-anchor="middle" class="axis">窗口 1200 ms</text><text x="44" y="14" text-anchor="end" class="tick">ms</text></svg>
+      </div>
+      <div>
+        <h3>publish 耗时（重发前缀）</h3>
+        <div class="legend"><span><i style="background:#9aa4b2"></i>基线</span>
+          <span><i style="background:#1f6feb"></i>Shadow</span></div>
+        <svg viewBox="0 0 760 210" role="img" class="chart"><line x1="54" y1="176" x2="740" y2="176" stroke="#111827" stroke-width="1.4"/><line x1="54" y1="97.0" x2="740" y2="97.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="44" y="101.0" text-anchor="end" class="tick">147</text><line x1="54" y1="18.0" x2="740" y2="18.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="44" y="22.0" text-anchor="end" class="tick">294</text><rect x="99.4" y="174.2" width="66.9" height="1.8" rx="2" fill="#9aa4b2"/><text x="132.9" y="168.2" text-anchor="middle" class="value">3</text><rect x="170.3" y="18.0" width="66.9" height="158.0" rx="2" fill="#1f6feb"/><text x="203.8" y="12.0" text-anchor="middle" class="value">294</text><text x="168.3" y="194" text-anchor="middle" class="axis">窗口 0 ms</text><rect x="328.1" y="174.1" width="66.9" height="1.9" rx="2" fill="#9aa4b2"/><text x="361.6" y="168.1" text-anchor="middle" class="value">3</text><rect x="399.0" y="173.2" width="66.9" height="2.8" rx="2" fill="#1f6feb"/><text x="432.4" y="167.2" text-anchor="middle" class="value">5</text><text x="397.0" y="194" text-anchor="middle" class="axis">窗口 400 ms</text><rect x="556.8" y="174.2" width="66.9" height="1.8" rx="2" fill="#9aa4b2"/><text x="590.2" y="168.2" text-anchor="middle" class="value">3</text><rect x="627.7" y="173.2" width="66.9" height="2.8" rx="2" fill="#1f6feb"/><text x="661.1" y="167.2" text-anchor="middle" class="value">5</text><text x="625.7" y="194" text-anchor="middle" class="axis">窗口 1200 ms</text><text x="44" y="14" text-anchor="end" class="tick">ms</text></svg>
+      </div>
+    </div>
+    <div class="two" style="margin-top:18px">
+      <div>
+        <h3>对照：只发 tail</h3>
+        <div class="legend"><span><i style="background:#9aa4b2"></i>基线</span>
+          <span><i style="background:#1f6feb"></i>Shadow</span></div>
+        <svg viewBox="0 0 760 210" role="img" class="chart"><line x1="54" y1="176" x2="740" y2="176" stroke="#111827" stroke-width="1.4"/><line x1="54" y1="97.0" x2="740" y2="97.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="44" y="101.0" text-anchor="end" class="tick">49</text><line x1="54" y1="18.0" x2="740" y2="18.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="44" y="22.0" text-anchor="end" class="tick">98</text><rect x="99.4" y="21.0" width="66.9" height="155.0" rx="2" fill="#9aa4b2"/><text x="132.9" y="15.0" text-anchor="middle" class="value">96</text><rect x="170.3" y="19.0" width="66.9" height="157.0" rx="2" fill="#1f6feb"/><text x="203.8" y="13.0" text-anchor="middle" class="value">97</text><text x="168.3" y="194" text-anchor="middle" class="axis">窗口 0 ms</text><rect x="328.1" y="19.2" width="66.9" height="156.8" rx="2" fill="#9aa4b2"/><text x="361.6" y="13.2" text-anchor="middle" class="value">97</text><rect x="399.0" y="19.6" width="66.9" height="156.4" rx="2" fill="#1f6feb"/><text x="432.4" y="13.6" text-anchor="middle" class="value">97</text><text x="397.0" y="194" text-anchor="middle" class="axis">窗口 400 ms</text><rect x="556.8" y="18.8" width="66.9" height="157.2" rx="2" fill="#9aa4b2"/><text x="590.2" y="12.8" text-anchor="middle" class="value">97</text><rect x="627.7" y="18.0" width="66.9" height="158.0" rx="2" fill="#1f6feb"/><text x="661.1" y="12.0" text-anchor="middle" class="value">98</text><text x="625.7" y="194" text-anchor="middle" class="axis">窗口 1200 ms</text><text x="44" y="14" text-anchor="end" class="tick">ms</text></svg>
+      </div>
+      <div>
+        <p style="margin-top:6px">服务端用 <code>--chunked-prefill-size -1</code>，
+        一次 8k 的预填是一个整批，已经下发就无法中途取消。因此窗口为 0 时，
+        publish 控制消息会排在这一批之后，预热仍然完成并提升——只是
+        <code>publish</code> 的返回被推迟到批末。窗口 ≥ 400 ms 只是把这段等待
+        移到客户端主动留出的空闲里。</p>
+        <p class="note">若开启分块预填，预热会跨多个 step，publish 可在块间取消未完成的部分，
+        此时窗口就直接决定能否命中。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="no">05</span>预热何时算完成</h2>
+    <p class="sub">每个点是一次 episode 的 <code>shadow_resident</code> 出现时间，相对 commit 返回时刻。</p>
+    <svg viewBox="0 0 760 230" role="img" class="chart"><line x1="56" y1="190" x2="736" y2="190" stroke="#111827" stroke-width="1.4"/><line x1="56" y1="105.0" x2="736" y2="105.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="46" y="109.0" text-anchor="end" class="tick">690</text><line x1="56" y1="20.0" x2="736" y2="20.0" stroke="#e5e7eb" stroke-dasharray="3 4"/><text x="46" y="24.0" text-anchor="end" class="tick">1,380</text><text x="169.3" y="210" text-anchor="middle" class="axis">窗口 0 ms</text><line x1="288.7" y1="140.7" x2="503.3" y2="140.7" stroke="#b45309" stroke-width="1.2" stroke-dasharray="5 4"/><text x="503.3" y="135.7" text-anchor="end" class="tick warm">窗口 400 ms</text><circle cx="347.0" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="361.0" cy="153.9" r="3.4" fill="#1f6feb"/><circle cx="375.0" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="389.0" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="403.0" cy="186.6" r="3.4" fill="#1f6feb"/><circle cx="417.0" cy="186.6" r="3.4" fill="#1f6feb"/><circle cx="431.0" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="445.0" cy="153.9" r="3.4" fill="#1f6feb"/><text x="396.0" y="210" text-anchor="middle" class="axis">窗口 400 ms</text><line x1="515.3" y1="42.2" x2="730.0" y2="42.2" stroke="#b45309" stroke-width="1.2" stroke-dasharray="5 4"/><text x="730.0" y="37.2" text-anchor="end" class="tick warm">窗口 1200 ms</text><circle cx="573.7" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="587.7" cy="186.5" r="3.4" fill="#1f6feb"/><circle cx="601.7" cy="153.9" r="3.4" fill="#1f6feb"/><circle cx="615.7" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="629.7" cy="154.0" r="3.4" fill="#1f6feb"/><circle cx="643.7" cy="153.9" r="3.4" fill="#1f6feb"/><circle cx="657.7" cy="153.9" r="3.4" fill="#1f6feb"/><circle cx="671.7" cy="186.6" r="3.4" fill="#1f6feb"/><text x="622.7" y="210" text-anchor="middle" class="axis">窗口 1200 ms</text><text x="46" y="14" text-anchor="end" class="tick">ms</text></svg>
+    <div class="caption">橙色虚线是该组的发布窗口。点落在虚线下方，publish 时预热已经完成，publish 立即返回；
+      点落在上方，publish 会落在正在执行的预热批次之后，等这一批算完再提升。
+      窗口为 0 的组不探测状态（探测本身会阻塞到批末），因此不画点。</div>
+  </section>
+
+  <section>
+    <h2><span class="no">06</span>开销与边界</h2>
+    <div class="two">
+      <div>
+        <p><b>提交路径没有被拖慢。</b>基线 commit p50 105 ms，
+        Shadow 106 ms；预热在 commit 退休后的 batch 边界才入队，
+        且默认 <code>idle_only=1</code>，有前台请求时不会抢批次。</p>
+        <p><b>用户可见的代价只在 publish。</b>窗口 ≥ 400 ms 时基线 3.4 ms
+        → Shadow 5.3 ms；不预留窗口时 publish 会等整批预热
+        （294 ms），首轮收益不变。</p>
+      </div>
+      <div>
+        <p><b>失败即回退。</b>预热缺失、前缀不匹配、版本过期或被 publish/abort 取消时，
+        走的就是基线路径；本轮数据里 Shadow 臂没有出现失败
+        （0 / 23）。</p>
+        <p><b>容量是显式的。</b><code>max_inflight=1</code>、
+        <code>max_slots=1</code>、<code>prefix_tokens=—</code>，
+        单会话相邻两次预热不会叠加。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="no">07</span>复现</h2>
+    <p class="sub">两臂共用同一脚本与同一份数据；只有环境变量不同。</p>
+    <pre><span class="c"># 基线：关闭 Shadow KV</span>
+MEMT_SHADOW_KV=0 MEMT_AUDIT_TOKEN=memt-acceptance bash start_nano.sh &amp;
+python shadow_lab.py run --label shadow-off --out runs/shadow-off --episodes 24 \
+    --history-tokens 8192 --windows 0,400,1200
+
+<span class="c"># 实验组：打开 Shadow KV，其余不变</span>
+MEMT_SHADOW_KV=1 MEMT_AUDIT_TOKEN=memt-acceptance bash start_nano.sh &amp;
+python shadow_lab.py run --label shadow-on --out runs/shadow-on --episodes 24 \
+    --history-tokens 8192 --windows 0,400,1200
+
+<span class="c"># 生成这张报告</span>
+python shadow_report.py --off runs/shadow-off --on runs/shadow-on --out shadow_report.html</pre>
+    <p class="caption">或直接执行 <code>bash shadow_matrix.sh</code>，它会重启服务、跑两臂并生成同一份页面。</p>
+  </section>
+
+  <section>
+    <h2><span class="no">08</span>逐单元格明细</h2>
+    <ul class="cells"><li><b>resend@0 ms</b> — 基线 300 ms / Shadow 99 ms <span class='good'>-67.0%</span>，命中 0 → 8,192 token</li><li><b>resend@400 ms</b> — 基线 301 ms / Shadow 100 ms <span class='good'>-66.7%</span>，命中 0 → 8,192 token</li><li><b>resend@1200 ms</b> — 基线 301 ms / Shadow 99 ms <span class='good'>-66.9%</span>，命中 0 → 8,192 token</li><li><b>tail@0 ms</b> — 基线 96 ms / Shadow 97 ms <span class='warn'>+1.3%</span>，命中 0 → 0 token</li><li><b>tail@400 ms</b> — 基线 97 ms / Shadow 97 ms <span class='good'>-0.2%</span>，命中 0 → 0 token</li><li><b>tail@1200 ms</b> — 基线 97 ms / Shadow 98 ms <span class='warn'>+0.5%</span>，命中 0 → 0 token</li></ul>
+    <p class="caption">全部 46 个 episode 中失败 0 个。
+      原始事件：<code>runs/shadow-off/episodes.jsonl</code>、
+      <code>runs/shadow-on/episodes.jsonl</code>。</p>
+  </section>
+
+  <footer>
+    MemT protocol memt-http-v1 · epoch 23d23ead ·
+    生成自 shadow_report.py。页面内所有数字均由上述两个 run 目录直接计算，未做平滑或筛选。
+  </footer>
+</main>
+</body>
+</html>

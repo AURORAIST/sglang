@@ -1,0 +1,56 @@
+{
+  "url": "http://127.0.0.1:30001",
+  "capabilities": {
+    "protocol": "memt-http-v1",
+    "epoch": "395fe3583a044fb49eae255bb0942ea1",
+    "memory_snapshot": "memt-memory-v1",
+    "chunk_tokens": 2048,
+    "max_prefill_tokens": 24576,
+    "snapshot_identity": null,
+    "memory_encoding": null,
+    "host_residency": false,
+    "auto_eviction": false,
+    "query_stream": true,
+    "stream_format": "cumulative",
+    "native_stream_format": "cumulative",
+    "kv_retention": true
+  },
+  "rows": [
+    {
+      "tokens": 1024,
+      "chunks": 1,
+      "commit_ms": 108.09236599016003,
+      "publish_ms": 3.1257789814844728,
+      "query_ms": 88.98861799389124,
+      "commit_ms_per_token": 0.10555895116226566,
+      "query_ms_per_token": 0.08690294725965941
+    },
+    {
+      "tokens": 2048,
+      "chunks": 1,
+      "commit_ms": 127.17634500586428,
+      "publish_ms": 3.235376992961392,
+      "query_ms": 97.95391399529763,
+      "commit_ms_per_token": 0.06209782470989467,
+      "query_ms_per_token": 0.04782905956801642
+    },
+    {
+      "tokens": 4096,
+      "chunks": 2,
+      "commit_ms": 251.74745003459975,
+      "publish_ms": 3.2500469824299216,
+      "query_ms": 153.3567949954886,
+      "commit_ms_per_token": 0.061461779793603455,
+      "query_ms_per_token": 0.03744062377819546
+    },
+    {
+      "tokens": 8192,
+      "chunks": 4,
+      "commit_ms": 501.45301001612097,
+      "publish_ms": 3.176197991706431,
+      "query_ms": 296.49591899942607,
+      "commit_ms_per_token": 0.06121252563673352,
+      "query_ms_per_token": 0.03619334948723463
+    }
+  ]
+}

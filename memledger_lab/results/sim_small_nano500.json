@@ -1,0 +1,199 @@
+{
+  "trace": "/home/lxy/infra/1211/wildchat_bench/traces/nano500",
+  "profile": "small",
+  "waves": 8,
+  "arrivals": 438,
+  "cost_provenance": "reference:memledger-report(h20-3e)",
+  "costs": {
+    "query_base_ms": 5.0,
+    "kv_read_ms_per_token": 0.0005,
+    "commit_base_ms": 6.0,
+    "commit_ms_per_token": 0.058,
+    "h2d_ms_per_mib": 0.05775,
+    "d2h_ms_per_mib": 0.05775,
+    "prefill_base_ms": 5.0,
+    "prefill_ms_per_token": 0.0398193359375,
+    "provenance": "reference:memledger-report(h20-3e)",
+    "fits": {}
+  },
+  "runs": [
+    {
+      "policy": "lru",
+      "gpu_slots": 2,
+      "queries": 284,
+      "commits": 154,
+      "ttft_p50_ms": 215.0614433593728,
+      "ttft_p99_ms": 2614.9325195312485,
+      "ttft_mean_ms": 592.472219870983,
+      "recovery_mean_ms": 17.175527481294015,
+      "recovery_total_ms": 4877.8498046875,
+      "publish_mean_ms": 22.582579019036093,
+      "publish_total_ms": 6413.45244140625,
+      "evictions": 193,
+      "migrations": 189,
+      "prefills": 269,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.0528169014084507,
+      "gpu_busy": 0.3589842012437175,
+      "makespan_s": 65.82970230371093,
+      "d2h_ms": 445.8300000000004,
+      "quota": {
+        "deferred-00": 1,
+        "heavy-00": 1,
+        "quiet-00": 1,
+        "quiet-01": 1
+      }
+    },
+    {
+      "policy": "space-fair",
+      "gpu_slots": 2,
+      "queries": 284,
+      "commits": 154,
+      "ttft_p50_ms": 214.9251240234371,
+      "ttft_p99_ms": 2617.242519531246,
+      "ttft_mean_ms": 590.2987620316619,
+      "recovery_mean_ms": 17.13598321619168,
+      "recovery_total_ms": 4866.619233398437,
+      "publish_mean_ms": 22.582579019036093,
+      "publish_total_ms": 6413.45244140625,
+      "evictions": 213,
+      "migrations": 209,
+      "prefills": 267,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.05985915492957746,
+      "gpu_busy": 0.35936513357238176,
+      "makespan_s": 65.83432230371095,
+      "d2h_ms": 492.0300000000004,
+      "quota": {
+        "deferred-00": 1,
+        "heavy-00": 1,
+        "quiet-00": 1,
+        "quiet-01": 1
+      }
+    }
+  ],
+  "interference": [
+    {
+      "gpu_slots": 2,
+      "policy": "lru",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 46,
+          "actual_recovery_ms": 472.01561035156254,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.261208920686142
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 139,
+          "actual_recovery_ms": 3302.850800781251,
+          "isolated_recovery_ms": 272.5800000000002,
+          "phi_ms": 21.800509358138495
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 49,
+          "actual_recovery_ms": 825.9467089843752,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.85605528539541
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 50,
+          "actual_recovery_ms": 277.03668457031245,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.540733691406249
+        }
+      ],
+      "phi_mean_ms": 13.614626813906574,
+      "phi_max_ms": 21.800509358138495,
+      "phi_worst": "heavy-00"
+    },
+    {
+      "gpu_slots": 2,
+      "policy": "space-fair",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 46,
+          "actual_recovery_ms": 485.87561035156256,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.56251326851223
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 139,
+          "actual_recovery_ms": 3181.1833398437507,
+          "isolated_recovery_ms": 272.5800000000002,
+          "phi_ms": 20.92520388376799
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 49,
+          "actual_recovery_ms": 871.0860351562501,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 17.77726602359694
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 50,
+          "actual_recovery_ms": 328.474248046875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.5694849609375
+        }
+      ],
+      "phi_mean_ms": 13.958617034203664,
+      "phi_max_ms": 20.92520388376799,
+      "phi_worst": "heavy-00"
+    }
+  ],
+  "tenant_detail": {
+    "2:lru": [
+      {
+        "tenant": "deferred-00",
+        "group": "deferred",
+        "queries": 46,
+        "commits": 25,
+        "ttft_p50_ms": 44.66053710937558,
+        "ttft_p99_ms": 2435.0643457031256,
+        "recovery_mean_ms": 10.26120892068614,
+        "recovery_total_ms": 472.0156103515625,
+        "prefills": 42
+      },
+      {
+        "tenant": "heavy-00",
+        "group": "heavy",
+        "queries": 139,
+        "commits": 76,
+        "ttft_p50_ms": 830.3306250000023,
+        "ttft_p99_ms": 2674.3907812499965,
+        "recovery_mean_ms": 23.761516552383092,
+        "recovery_total_ms": 3302.8508007812497,
+        "prefills": 136
+      },
+      {
+        "tenant": "quiet-00",
+        "group": "quiet",
+        "queries": 49,
+        "commits": 26,
+        "ttft_p50_ms": 160.18429003906203,
+        "ttft_p99_ms": 2150.1911210937615,
+        "recovery_mean_ms": 16.856055285395406,
+        "recovery_total_ms": 825.9467089843749,
+        "prefills": 45
+      },
+      {
+        "tenant": "quiet-01",
+        "group": "quiet",
+        "queries": 50,
+        "commits": 27,
+        "ttft_p50_ms": 234.84718457030976,
+        "ttft_p99_ms": 2213.4438378906343,
+        "recovery_mean_ms": 5.54073369140625,
+        "recovery_total_ms": 277.0366845703125,
+        "prefills": 46
+      }
+    ]
+  }
+}

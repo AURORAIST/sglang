@@ -1,0 +1,4 @@
+aiohttp>=3.10,<4
+pyarrow>=14
+tokenizers>=0.22.2,<0.24
+Jinja2>=3.1.6,<4

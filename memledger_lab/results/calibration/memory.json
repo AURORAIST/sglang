@@ -1,0 +1,46 @@
+{
+  "model": "MemT-1.0-Nano",
+  "model_dir": "/home/lxy/infra/1211/models/MemT-1.0-Nano",
+  "tp": 1,
+  "geometry": {
+    "name": "MemT-1.0-Nano",
+    "hidden_size": 2048,
+    "num_layers": 40,
+    "full_attention_layers": [
+      3,
+      7,
+      11,
+      15,
+      19,
+      23,
+      27,
+      31,
+      35,
+      39
+    ],
+    "tp": 1,
+    "memory_bytes": 41943040,
+    "mamba_bytes": 32931840,
+    "conv_state_bytes": 1474560,
+    "recurrent_state_bytes": 31457280,
+    "session_bytes": 74874880,
+    "kv_bytes_per_token": 20480
+  },
+  "session": {
+    "memory_bytes": 41943040,
+    "mamba_bytes": 32931840,
+    "conv_state_bytes": 1474560,
+    "recurrent_state_bytes": 31457280,
+    "session_bytes": 74874880
+  },
+  "kv": {
+    "bytes_per_token": 20480,
+    "bytes_per_4k": 83886080,
+    "tokens_per_gib": 52428
+  },
+  "equivalent_kv_tokens": {
+    "memory_matrix": 2048.0,
+    "mamba": 1608.0,
+    "session": 3656.0
+  }
+}

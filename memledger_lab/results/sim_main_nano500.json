@@ -1,0 +1,2712 @@
+{
+  "trace": "/home/lxy/infra/1211/wildchat_bench/traces/nano500",
+  "profile": "main",
+  "waves": 4,
+  "arrivals": 1446,
+  "cost_provenance": "reference:memledger-report(h20-3e)",
+  "costs": {
+    "query_base_ms": 5.0,
+    "kv_read_ms_per_token": 0.0005,
+    "commit_base_ms": 6.0,
+    "commit_ms_per_token": 0.058,
+    "h2d_ms_per_mib": 0.05775,
+    "d2h_ms_per_mib": 0.05775,
+    "prefill_base_ms": 5.0,
+    "prefill_ms_per_token": 0.0398193359375,
+    "provenance": "reference:memledger-report(h20-3e)",
+    "fits": {}
+  },
+  "runs": [
+    {
+      "policy": "lru",
+      "gpu_slots": 8,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1088.2177587890765,
+      "ttft_p99_ms": 6018.518409179687,
+      "ttft_mean_ms": 1795.3791630089725,
+      "recovery_mean_ms": 14.00928918418031,
+      "recovery_total_ms": 13154.722543945312,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 803,
+      "migrations": 748,
+      "prefills": 901,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.04046858359957402,
+      "gpu_busy": 0.1956660915299038,
+      "makespan_s": 345.76055858496096,
+      "d2h_ms": 1799.48999999997,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "economic",
+      "gpu_slots": 8,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1077.1508183593833,
+      "ttft_p99_ms": 6018.518409179687,
+      "ttft_mean_ms": 1770.7139710223967,
+      "recovery_mean_ms": 14.060429167498668,
+      "recovery_total_ms": 13202.74298828125,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 752,
+      "migrations": 703,
+      "prefills": 908,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.03301384451544196,
+      "gpu_busy": 0.1954079260284987,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 1695.5399999999725,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "drf",
+      "gpu_slots": 8,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1051.732497070334,
+      "ttft_p99_ms": 5991.938582031247,
+      "ttft_mean_ms": 1780.064682134626,
+      "recovery_mean_ms": 14.513319938099041,
+      "recovery_total_ms": 13628.007421875,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 865,
+      "migrations": 814,
+      "prefills": 914,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.026624068157614485,
+      "gpu_busy": 0.1970342268394997,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 1951.9499999999664,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "space-fair",
+      "gpu_slots": 8,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1051.732497070334,
+      "ttft_p99_ms": 5991.938582031247,
+      "ttft_mean_ms": 1780.064682134626,
+      "recovery_mean_ms": 14.513319938099041,
+      "recovery_total_ms": 13628.007421875,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 865,
+      "migrations": 814,
+      "prefills": 914,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.026624068157614485,
+      "gpu_busy": 0.1970342268394997,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 1951.9499999999664,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "lru",
+      "gpu_slots": 16,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1067.0161386718828,
+      "ttft_p99_ms": 5977.862303710937,
+      "ttft_mean_ms": 1770.6105196758072,
+      "recovery_mean_ms": 13.05525798826045,
+      "recovery_total_ms": 12258.887250976562,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 562,
+      "migrations": 538,
+      "prefills": 870,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.07348242811501597,
+      "gpu_busy": 0.19264875115644303,
+      "makespan_s": 345.76055858496096,
+      "d2h_ms": 1298.2199999999818,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "economic",
+      "gpu_slots": 16,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1013.9719970701844,
+      "ttft_p99_ms": 6004.658409179685,
+      "ttft_mean_ms": 1713.5851721225076,
+      "recovery_mean_ms": 12.935501099282813,
+      "recovery_total_ms": 12146.435532226562,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 556,
+      "migrations": 532,
+      "prefills": 870,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.07348242811501597,
+      "gpu_busy": 0.19231390753164143,
+      "makespan_s": 345.76055858496096,
+      "d2h_ms": 1284.3599999999822,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "drf",
+      "gpu_slots": 16,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 954.9569873047149,
+      "ttft_p99_ms": 5181.764104492186,
+      "ttft_mean_ms": 1616.9096676078702,
+      "recovery_mean_ms": 12.711696525143104,
+      "recovery_total_ms": 11936.283037109375,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 607,
+      "migrations": 583,
+      "prefills": 872,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.07135250266240682,
+      "gpu_busy": 0.1919058815315653,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 1402.1699999999794,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "space-fair",
+      "gpu_slots": 16,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1004.6173095703416,
+      "ttft_p99_ms": 5991.938582031247,
+      "ttft_mean_ms": 1746.6152717007021,
+      "recovery_mean_ms": 13.17872732794196,
+      "recovery_total_ms": 12374.8249609375,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 632,
+      "migrations": 608,
+      "prefills": 873,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.07028753993610223,
+      "gpu_busy": 0.19346276045853383,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 1459.919999999978,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "lru",
+      "gpu_slots": 24,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 1008.5777539062401,
+      "ttft_p99_ms": 5150.426637695313,
+      "ttft_mean_ms": 1591.641133662182,
+      "recovery_mean_ms": 10.48579525363585,
+      "recovery_total_ms": 9846.161743164062,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 287,
+      "migrations": 271,
+      "prefills": 810,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.13738019169329074,
+      "gpu_busy": 0.18580765997619703,
+      "makespan_s": 345.76055858496096,
+      "d2h_ms": 662.9699999999968,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "economic",
+      "gpu_slots": 24,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 940.2889130858239,
+      "ttft_p99_ms": 5936.498582031247,
+      "ttft_mean_ms": 1637.4729704202368,
+      "recovery_mean_ms": 11.633262810752795,
+      "recovery_total_ms": 10923.633779296875,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 351,
+      "migrations": 335,
+      "prefills": 830,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.11608093716719915,
+      "gpu_busy": 0.18865732721460388,
+      "makespan_s": 345.76055858496096,
+      "d2h_ms": 810.8099999999934,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "drf",
+      "gpu_slots": 24,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 912.182426757674,
+      "ttft_p99_ms": 5147.114104492188,
+      "ttft_mean_ms": 1567.8818108141568,
+      "recovery_mean_ms": 11.415607985556441,
+      "recovery_total_ms": 10719.2558984375,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 363,
+      "migrations": 347,
+      "prefills": 826,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.12034078807241747,
+      "gpu_busy": 0.18840759340241456,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 838.5299999999927,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    },
+    {
+      "policy": "space-fair",
+      "gpu_slots": 24,
+      "queries": 939,
+      "commits": 507,
+      "ttft_p50_ms": 913.9983554687642,
+      "ttft_p99_ms": 5170.214104492185,
+      "ttft_mean_ms": 1574.9277962686795,
+      "recovery_mean_ms": 11.223609443640175,
+      "recovery_total_ms": 10538.969267578124,
+      "publish_mean_ms": 18.997396795335796,
+      "publish_total_ms": 17838.555590820313,
+      "evictions": 348,
+      "migrations": 332,
+      "prefills": 825,
+      "kv_evictions": 0,
+      "kv_hit_rate": 0.12140575079872204,
+      "gpu_busy": 0.18783317767156352,
+      "makespan_s": 345.7628685849609,
+      "d2h_ms": 803.8799999999935,
+      "quota": {
+        "deferred-00": 1,
+        "deferred-01": 1,
+        "deferred-02": 1,
+        "deferred-03": 1,
+        "heavy-00": 1,
+        "heavy-01": 1,
+        "heavy-02": 1,
+        "heavy-03": 1,
+        "heavy-04": 1,
+        "heavy-05": 1,
+        "heavy-06": 1,
+        "heavy-07": 1,
+        "quiet-00": 1,
+        "quiet-01": 1,
+        "quiet-02": 1,
+        "quiet-03": 1,
+        "quiet-04": 1,
+        "quiet-05": 1,
+        "quiet-06": 1,
+        "quiet-07": 1,
+        "quiet-08": 1,
+        "quiet-09": 1,
+        "quiet-10": 1,
+        "quiet-11": 1
+      }
+    }
+  ],
+  "interference": [
+    {
+      "gpu_slots": 8,
+      "policy": "lru",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 252.561357421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.02673130580357
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 271.3274365234375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.222043531013258
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 484.9076611328125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 25.521455849095396
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 326.05109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.540426682692308
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1059.6190966796876,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 11.113939465181327
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 949.3698095703123,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 11.043148076305648
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 901.8007861328124,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 13.32713196835275
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1210.5343798828121,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 12.84700463271722
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 860.6836914062496,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 13.194977042214905
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1642.5363525390626,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 26.871164079632674
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 635.4036035156249,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 9.696492919921871
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1343.0815380859374,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 13.65641323355741
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 475.91144531250006,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.036457812500004
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 120.1424365234375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.005934855143229
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 417.012822265625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 18.130992272418478
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 413.9918994140625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.922765362079328
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 189.326337890625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.231579908288044
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 112.57093749999999,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.020390624999999
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 300.803720703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.742990025111608
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 322.39019042968755,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 9.482064424402575
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 342.1927685546875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.673806242766204
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 161.310283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.065514160156251
+        }
+      ],
+      "phi_mean_ms": 12.686786073400464,
+      "phi_max_ms": 26.871164079632674,
+      "phi_worst": "heavy-05"
+    },
+    {
+      "gpu_slots": 8,
+      "policy": "economic",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 145.159912109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.912376767113095
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 322.543798828125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 9.77405450994318
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 464.735537109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 24.45976511101974
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 222.33217773437502,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.55123760516827
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1083.914716796875,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 11.41388539255401
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 856.2663769531249,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 9.76775858839897
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 889.2749316406248,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 13.114829349841097
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1216.922709960937,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 12.924911097084596
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 861.6000146484371,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 13.211052888569071
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1609.160009765625,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 26.285614206414472
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 665.2892529296873,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 10.230165230887271
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1352.8589013671874,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 13.77010350426962
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 429.1395263671875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 17.1655810546875
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 358.97298828124997,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.607521229619564
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 201.29424316406252,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.751923615828805
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 135.712275390625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.846866978236607
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 433.988466796875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.499588099888394
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 455.24105957031253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.389442928538603
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 161.310283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.065514160156251
+        }
+      ],
+      "phi_mean_ms": 12.676203920791748,
+      "phi_max_ms": 26.285614206414472,
+      "phi_worst": "heavy-05"
+    },
+    {
+      "gpu_slots": 8,
+      "policy": "drf",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 342.3233154296875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.301110258556548
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 368.1868896484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 11.157178474195076
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 496.4576611328125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 26.1293505859375
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 454.8600195312501,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 17.49461613581731
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1047.6099365234375,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 10.965678228684412
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 889.9919189453122,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 10.229752314319343
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 867.4284814453124,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 12.744550532971395
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1126.661293945312,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 11.824162121284292
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 838.2984423828123,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 12.802253375137056
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1579.1765283203122,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 25.759588216145826
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 566.9867236328124,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 8.474762922014508
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1366.7189013671873,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 13.931266294967292
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 480.5314453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.2212578125
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 459.8421484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.993136888586957
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 205.91424316406253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.952793181046196
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 151.30469726562498,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.403739188058035
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 445.997626953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.928486676897322
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 457.5510595703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.45738410500919
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 145.140283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 7.25701416015625
+        }
+      ],
+      "phi_mean_ms": 13.688115968877808,
+      "phi_max_ms": 26.1293505859375,
+      "phi_worst": "deferred-02"
+    },
+    {
+      "gpu_slots": 8,
+      "policy": "space-fair",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 342.3233154296875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.301110258556548
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 368.1868896484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 11.157178474195076
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 496.4576611328125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 26.1293505859375
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 454.8600195312501,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 17.49461613581731
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1047.6099365234375,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 10.965678228684412
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 889.9919189453122,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 10.229752314319343
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 867.4284814453124,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 12.744550532971395
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1126.661293945312,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 11.824162121284292
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 838.2984423828123,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 12.802253375137056
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1579.1765283203122,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 25.759588216145826
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 566.9867236328124,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 8.474762922014508
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1366.7189013671873,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 13.931266294967292
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 480.5314453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.2212578125
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 459.8421484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.993136888586957
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 205.91424316406253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.952793181046196
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 151.30469726562498,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.403739188058035
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 445.997626953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.928486676897322
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 457.5510595703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.45738410500919
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 145.140283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 7.25701416015625
+        }
+      ],
+      "phi_mean_ms": 13.688115968877808,
+      "phi_max_ms": 26.1293505859375,
+      "phi_worst": "deferred-02"
+    },
+    {
+      "gpu_slots": 16,
+      "policy": "lru",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 208.45685546874998,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 9.926516927083332
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 238.42892578125003,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 7.225118963068183
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 457.805537109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 24.095028268914472
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 217.71217773437502,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.373545297475962
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1020.4060693359374,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 10.629828016493054
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 895.6462646484374,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 10.307209104773115
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 884.6942724609373,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 13.037191058659953
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1091.1985449218746,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 11.391689572217981
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 860.6836914062496,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 13.194977042214905
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1602.5337207031253,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 26.16936352110746
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 537.5607128906249,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 7.949298444475445
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1196.2507324218748,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 11.949078283975286
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 471.2914453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 18.8516578125
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 105.306103515625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.387754313151041
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 338.363330078125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.711449133831522
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 411.68189941406246,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.833919208233171
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 184.706337890625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.030710343070652
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 93.71285156249999,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 3.3468875558035713
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 296.183720703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.577990025111607
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 307.27512207031253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 9.03750359030331
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 339.8827685546875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.588250687210648
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 137.913271484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.89566357421875
+        }
+      ],
+      "phi_mean_ms": 11.734169667964606,
+      "phi_max_ms": 26.16936352110746,
+      "phi_worst": "heavy-05"
+    },
+    {
+      "gpu_slots": 16,
+      "policy": "economic",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 140.539912109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.692376767113095
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 265.8510400390625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.056092122395833
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 450.875537109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 23.73029142680921
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 148.459091796875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.709965069110576
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1070.1136865234375,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 11.243502302758486
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 816.3832031249998,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 9.22141374143835
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 801.4112158203125,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 11.62561382746292
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1081.6356005859373,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 11.2750682998285
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 825.1172851562499,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 12.571005002741225
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1507.2786083984374,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 24.498221199972583
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 674.5292529296872,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 10.39516523088727
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1297.3995849609373,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 13.125227732103921
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 365.722646484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.628905859375
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 295.8918994140625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.86486519191576
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 201.29424316406252,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.751923615828805
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 93.71285156249999,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 3.3468875558035713
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 293.873720703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.495490025111607
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 211.100732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.417690142463234
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 361.7384765625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.639366957720588
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 385.64196777343756,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.28303584346065
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 137.913271484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.89566357421875
+        }
+      ],
+      "phi_mean_ms": 11.477100234189244,
+      "phi_max_ms": 24.498221199972583,
+      "phi_worst": "heavy-05"
+    },
+    {
+      "gpu_slots": 16,
+      "policy": "drf",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 342.3233154296875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.301110258556548
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 368.1868896484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 11.157178474195076
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 496.4576611328125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 26.1293505859375
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 454.8600195312501,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 17.49461613581731
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 957.9332861328126,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 9.858559088059414
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 702.5386083984374,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 7.661898745184073
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 445.544375,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 5.5939724576271175
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 966.6991259765625,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 9.873403975323932
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 352.73739257812497,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 4.283638466282893
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1443.4793359374999,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 23.37893571820175
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 433.07653320312494,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 6.083509521484373
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1272.9691845703123,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 12.84115330895712
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 480.5314453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.2212578125
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 459.8421484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.993136888586957
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 205.91424316406253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.952793181046196
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 151.30469726562498,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.403739188058035
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 445.997626953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.928486676897322
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 457.5510595703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.45738410500919
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 161.310283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.065514160156251
+        }
+      ],
+      "phi_mean_ms": 12.590264188694329,
+      "phi_max_ms": 26.1293505859375,
+      "phi_worst": "deferred-02"
+    },
+    {
+      "gpu_slots": 16,
+      "policy": "space-fair",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 117.3410400390625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.587668573288691
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 209.69277343750002,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.354326467803031
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 416.5435302734375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 21.923343698601975
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 120.48142089843749,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.633900803786057
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1047.6099365234375,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 10.965678228684412
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 889.9919189453122,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 10.229752314319343
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 867.4284814453124,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 12.744550532971395
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1126.661293945312,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 11.824162121284292
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 838.2984423828123,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 12.802253375137056
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1579.1765283203122,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 25.759588216145826
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 566.9867236328124,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 8.474762922014508
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1275.2791845703125,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 12.8680137740734
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 339.936474609375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.597458984375
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 66.6112060546875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 2.7754669189453125
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 284.798583984375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.382547129755435
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 205.91424316406253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.952793181046196
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 151.30469726562498,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.403739188058035
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 445.997626953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.928486676897322
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 457.5510595703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.45738410500919
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 161.310283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.065514160156251
+        }
+      ],
+      "phi_mean_ms": 11.656454759947815,
+      "phi_max_ms": 25.759588216145826,
+      "phi_worst": "heavy-05"
+    },
+    {
+      "gpu_slots": 24,
+      "policy": "lru",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 203.83685546874997,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 9.706516927083332
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 233.80892578125003,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 7.085118963068183
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 453.185537109375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 23.851870374177633
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 213.092177734375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.195852989783655
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 943.556591796875,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 9.681069034529319
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 710.3427197265623,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 7.768804379815922
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 482.56055664062495,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 6.221365366790253
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 949.1344091796874,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 9.659200111947406
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 396.5282080078125,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 5.051898386101973
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1220.651767578125,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 19.46968013294956
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 404.35003417968744,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 5.570536324637275
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1044.096982421875,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 10.179848632812499
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 424.51952636718755,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.9807810546875
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 81.8855517578125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 3.4118979899088537
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 295.8918994140625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.86486519191576
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 389.04001953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.963077674278846
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 154.5164990234375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.718108653192934
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 145.4721630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.390868791852679
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 80.4688134765625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 2.873886195591518
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 286.943720703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.247990025111607
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 153.07765625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 9.004568014705882
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 222.25357910156248,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.536869973575367
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 307.5023876953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 11.38897732204861
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 49.4451611328125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 2.472258056640625
+        }
+      ],
+      "phi_mean_ms": 9.595662940300299,
+      "phi_max_ms": 23.851870374177633,
+      "phi_worst": "deferred-02"
+    },
+    {
+      "gpu_slots": 24,
+      "policy": "economic",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 119.65104003906251,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.6976685732886905
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 256.6110400390625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 7.776092122395834
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 437.592158203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 23.031166221217106
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 125.1014208984375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.811593111478365
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 1028.9485546874998,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 10.735290798611107
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 777.0728222656248,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 8.682915373501709
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 723.0159619140626,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 10.296880710407839
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 1011.5055322265625,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 10.419823563738566
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 744.5650048828124,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 11.157807103207235
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1262.844462890625,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 20.20990285773026
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 579.9510693359375,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 8.706269095284599
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1146.526357421875,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 11.370887876998545
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 339.936474609375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.597458984375
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 284.798583984375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.382547129755435
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 158.73734863281248,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.901623853600543
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 86.7828515625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 3.0993875558035713
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 284.633720703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.165490025111607
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 111.5791259765625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.563477998621323
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 256.66474609374995,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 7.5489631204044105
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 329.25052734375004,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.194463975694445
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 137.913271484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.89566357421875
+        }
+      ],
+      "phi_mean_ms": 10.21783365656112,
+      "phi_max_ms": 23.031166221217106,
+      "phi_worst": "deferred-02"
+    },
+    {
+      "gpu_slots": 24,
+      "policy": "drf",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 117.3410400390625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.587668573288691
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 209.69277343750002,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.354326467803031
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 416.5435302734375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 21.923343698601975
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 120.48142089843749,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.633900803786057
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 908.0870605468749,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 9.243173586998454
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 626.8442871093749,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 6.624990234374998
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 362.484912109375,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 4.1861849510063545
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 966.6991259765625,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 9.873403975323932
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 352.73739257812497,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 4.283638466282893
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1443.4793359374999,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 23.37893571820175
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 433.07653320312494,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 6.083509521484373
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1062.3111767578123,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 10.391641590207119
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 480.5314453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.2212578125
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 131.1162939453125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.4631789143880205
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 459.8421484375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 19.993136888586957
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 205.91424316406253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.952793181046196
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 151.30469726562498,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.403739188058035
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 445.997626953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.928486676897322
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 457.5510595703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.45738410500919
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 161.310283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.065514160156251
+        }
+      ],
+      "phi_mean_ms": 11.00307214084985,
+      "phi_max_ms": 23.37893571820175,
+      "phi_worst": "heavy-05"
+    },
+    {
+      "gpu_slots": 24,
+      "policy": "space-fair",
+      "tenants": [
+        {
+          "tenant": "deferred-00",
+          "requests": 21,
+          "actual_recovery_ms": 117.3410400390625,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.587668573288691
+        },
+        {
+          "tenant": "deferred-01",
+          "requests": 33,
+          "actual_recovery_ms": 209.69277343750002,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 6.354326467803031
+        },
+        {
+          "tenant": "deferred-02",
+          "requests": 19,
+          "actual_recovery_ms": 416.5435302734375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 21.923343698601975
+        },
+        {
+          "tenant": "deferred-03",
+          "requests": 26,
+          "actual_recovery_ms": 120.48142089843749,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 4.633900803786057
+        },
+        {
+          "tenant": "heavy-00",
+          "requests": 81,
+          "actual_recovery_ms": 957.9332861328126,
+          "isolated_recovery_ms": 159.3900000000001,
+          "phi_ms": 9.858559088059414
+        },
+        {
+          "tenant": "heavy-01",
+          "requests": 73,
+          "actual_recovery_ms": 691.4855908203124,
+          "isolated_recovery_ms": 143.22000000000008,
+          "phi_ms": 7.5104875454837305
+        },
+        {
+          "tenant": "heavy-02",
+          "requests": 59,
+          "actual_recovery_ms": 445.544375,
+          "isolated_recovery_ms": 115.50000000000007,
+          "phi_ms": 5.5939724576271175
+        },
+        {
+          "tenant": "heavy-03",
+          "requests": 82,
+          "actual_recovery_ms": 966.6991259765625,
+          "isolated_recovery_ms": 157.0800000000001,
+          "phi_ms": 9.873403975323932
+        },
+        {
+          "tenant": "heavy-04",
+          "requests": 57,
+          "actual_recovery_ms": 352.73739257812497,
+          "isolated_recovery_ms": 108.57000000000006,
+          "phi_ms": 4.283638466282893
+        },
+        {
+          "tenant": "heavy-05",
+          "requests": 57,
+          "actual_recovery_ms": 1443.4793359374999,
+          "isolated_recovery_ms": 110.88000000000007,
+          "phi_ms": 23.37893571820175
+        },
+        {
+          "tenant": "heavy-06",
+          "requests": 56,
+          "actual_recovery_ms": 433.07653320312494,
+          "isolated_recovery_ms": 92.40000000000005,
+          "phi_ms": 6.083509521484373
+        },
+        {
+          "tenant": "heavy-07",
+          "requests": 86,
+          "actual_recovery_ms": 1064.6211767578122,
+          "isolated_recovery_ms": 168.6300000000001,
+          "phi_ms": 10.418502055323398
+        },
+        {
+          "tenant": "quiet-00",
+          "requests": 25,
+          "actual_recovery_ms": 339.936474609375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.597458984375
+        },
+        {
+          "tenant": "quiet-01",
+          "requests": 24,
+          "actual_recovery_ms": 66.6112060546875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 2.7754669189453125
+        },
+        {
+          "tenant": "quiet-02",
+          "requests": 23,
+          "actual_recovery_ms": 284.798583984375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.382547129755435
+        },
+        {
+          "tenant": "quiet-03",
+          "requests": 26,
+          "actual_recovery_ms": 441.05324707031247,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 16.963586425781248
+        },
+        {
+          "tenant": "quiet-04",
+          "requests": 23,
+          "actual_recovery_ms": 205.91424316406253,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.952793181046196
+        },
+        {
+          "tenant": "quiet-05",
+          "requests": 14,
+          "actual_recovery_ms": 147.7821630859375,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 10.555868791852678
+        },
+        {
+          "tenant": "quiet-06",
+          "requests": 28,
+          "actual_recovery_ms": 151.30469726562498,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 5.403739188058035
+        },
+        {
+          "tenant": "quiet-07",
+          "requests": 28,
+          "actual_recovery_ms": 445.997626953125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 15.928486676897322
+        },
+        {
+          "tenant": "quiet-08",
+          "requests": 17,
+          "actual_recovery_ms": 213.410732421875,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 12.553572495404412
+        },
+        {
+          "tenant": "quiet-09",
+          "requests": 34,
+          "actual_recovery_ms": 457.5510595703125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 13.45738410500919
+        },
+        {
+          "tenant": "quiet-10",
+          "requests": 27,
+          "actual_recovery_ms": 403.66336914062504,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 14.950495153356483
+        },
+        {
+          "tenant": "quiet-11",
+          "requests": 20,
+          "actual_recovery_ms": 161.310283203125,
+          "isolated_recovery_ms": 0.0,
+          "phi_ms": 8.065514160156251
+        }
+      ],
+      "phi_mean_ms": 10.461965065912663,
+      "phi_max_ms": 23.37893571820175,
+      "phi_worst": "heavy-05"
+    }
+  ],
+  "tenant_detail": {}
+}

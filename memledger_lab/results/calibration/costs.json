@@ -1,0 +1,27 @@
+{
+  "query_base_ms": 5.0,
+  "kv_read_ms_per_token": 0.0005,
+  "commit_base_ms": 28.73039560812606,
+  "commit_ms_per_token": 0.0568715878004063,
+  "h2d_ms_per_mib": 0.018360073665560465,
+  "d2h_ms_per_mib": 0.019699788667440935,
+  "prefill_base_ms": 44.115054254096165,
+  "prefill_ms_per_token": 0.0299697284484192,
+  "provenance": "measured",
+  "fits": {
+    "query": {
+      "slope": 0.0299697284484192,
+      "intercept": 44.115054254096165,
+      "r2": 0.9823016000223868,
+      "mape": 0.0869133797237812,
+      "points": 4
+    },
+    "commit": {
+      "slope": 0.0568715878004063,
+      "intercept": 28.73039560812606,
+      "r2": 0.9906880307184213,
+      "mape": 0.09756232550831809,
+      "points": 4
+    }
+  }
+}

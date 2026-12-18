@@ -1,0 +1,4 @@
+# Corpora and generated traces are data, not source: keep them out of git so
+# cloning/copying the code never pulls multi-gigabyte files.
+dataset/
+memt-state/

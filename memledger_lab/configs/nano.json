@@ -1,0 +1,32 @@
+{
+  "model": "MemT-1.0-Nano",
+  "model_dir": "/home/lxy/infra/1211/models/MemT-1.0-Nano",
+  "reference": {
+    "source": "MemLedger report, H20-3e, not yet reproduced on this node",
+    "memory_mib": 40.0,
+    "mamba_mib": 33.75,
+    "kv_kib_per_token": 10.0,
+    "h2d_ms_per_session": 2.31,
+    "prefill_ms_per_4k": 163.1,
+    "first_divergence_layer": 3,
+    "total_layers": 40
+  },
+  "costs": {
+    "query_base_ms": 5.0,
+    "kv_read_ms_per_token": 0.0005,
+    "commit_base_ms": 6.0,
+    "commit_ms_per_token": 0.058,
+    "h2d_ms_per_mib": 0.05775,
+    "d2h_ms_per_mib": 0.05775,
+    "prefill_base_ms": 5.0,
+    "prefill_ms_per_token": 0.03982
+  },
+  "simulation": {
+    "gpu_slots": 8,
+    "cpu_slots": 32,
+    "kv_tokens": 131072,
+    "session_mib": 40,
+    "commit_every": 2,
+    "deferred_delay_ms": 200
+  }
+}
