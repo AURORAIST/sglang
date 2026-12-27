@@ -30,6 +30,14 @@ class Transaction:
     handle: SlotHandle
     receipts: dict = field(default_factory=dict)
     has_memory: bool = False
+    # Tokens this transaction will write, accumulated from commit segments that
+    # were buffered instead of forwarded one by one. Their forward is the
+    # publish's, so the payload belongs to the transaction, not to a segment.
+    payload: list = field(default_factory=list)
+
+    # Only the opt-in lifecycle guard sets this. Segment acceptance alone
+    # does not certify that the merged forward reached the candidate.
+    pending_forward: str | None = None
 
     @property
     def slot(self):
@@ -50,6 +58,16 @@ class PreparedRequest:
     complete: bool = False
     receipt: str | None = None
     accessed: bool = False
+    # Payload tokens an admission prepended so a commit segment could continue
+    # the segment before it. The step plan bills only the new tokens.
+    carried: int = 0
+    # This commit segment was accepted into its transaction's buffer instead of
+    # being forwarded: its tokens are written by the publish's single forward.
+    buffered: bool = False
+    # Payload tokens this commit's forwards have already written. A payload the
+    # scheduler sliced reports one slice at a time, so the receipt only counts as
+    # applied once every token of the payload is in the candidate.
+    written: int = 0
 
     @property
     def slot(self):
@@ -68,6 +86,8 @@ class WorkerSessions:
         self.memory_read = {}  # Also registers sessions without a GPU slot.
         self.has_memory = {}
         self.instances = {}
+        # Worker-local continuation only after a confirmed native close.
+        self.pending_kv_reopen = {}
 
     def create(self, session, source=None, *, memory_read=True, instance=None):
         if self.contains(session):
@@ -140,8 +160,7 @@ class WorkerSessions:
         )
 
     def _copy(self, source, destination):
-        for storage in self.pool.storage.values():
-            storage[destination].copy_(storage[source])
+        self.pool.copy_slot(source, destination)
 
     def needs_begin(self, session, transaction):
         self.require(session)
@@ -180,12 +199,13 @@ class WorkerSessions:
         )
         return value
 
-    def prepare(self, rid, transaction=None, *, receipt=None):
+    def prepare(self, rid, transaction=None, *, receipt=None, payload=None):
         request = MemoryRequest.from_rid(rid)
         receipt = receipt or request.nonce
         self.require_gpu_access(request.session)
         if self.has_active_request(request.session):
             raise SessionError("Session has an active request")
+        transaction_state = None
         if request.operation == "commit":
             transaction_state = self.transaction(request.session, transaction)
             if len(transaction_state.receipts) >= MAX_TRANSACTION_RECEIPTS:
@@ -196,6 +216,8 @@ class WorkerSessions:
                 raise SessionError(
                     "Commit nonce already used; inspect transaction status"
                 )
+            if payload is not None and len(payload) != request.length:
+                raise ValueError("A buffered commit segment must carry its tokens")
             handle = transaction_state.handle
             transaction_state.receipts[receipt] = ReceiptStatus.PENDING
         elif request.operation == "shadow":
@@ -205,9 +227,16 @@ class WorkerSessions:
         else:
             handle = self._ensure_published_slot(request.session)
         self.pool.pin(handle)
-        self.requests[rid] = PreparedRequest(
-            request, StateLease(request, handle), receipt=receipt
+        record = PreparedRequest(
+            request,
+            StateLease(request, handle),
+            receipt=receipt,
+            buffered=payload is not None,
         )
+        if payload is not None:
+            # Accepted, not written: publish runs these tokens as one forward.
+            transaction_state.payload.extend(payload)
+        self.requests[rid] = record
 
     def note_request_access(self, rid):
         record = self.requests.get(rid)
@@ -239,20 +268,61 @@ class WorkerSessions:
         ]
 
     def advance(self, rid, count):
-        """Record a commit whose forward already wrote the transaction slot."""
+        """Record the payload a commit's forward already wrote.
+
+        One payload may be forwarded in several scheduler slices; the receipt
+        only becomes applied once the last slice is in, so a commit that never
+        finishes its prefill can never be published.
+        """
         record = self.requests[rid]
-        if record.complete or count != record.request.length:
-            raise RuntimeError("Commit must finish in exactly one forward")
+        if record.complete:
+            raise RuntimeError("Commit already finished")
+        if type(count) is not int or count < 1:
+            raise RuntimeError("A commit forward writes at least one token")
+        if record.written + count > record.request.length:
+            raise RuntimeError("Commit slices exceed the payload")
+        record.written += count
+        if record.written < record.request.length:
+            return
         record.complete = True
         transaction_state = self.transactions[record.request.session]
         transaction_state.receipts[record.receipt] = ReceiptStatus.APPLIED
         transaction_state.has_memory = True
+
+    def rewind(self, rid):
+        """Put a commit's candidate back to the state its transaction started with.
+
+        A preempted slice is retried from its first token, so the rows the
+        earlier slices wrote have to be undone first; the published slot the
+        transaction started from is what they are overwritten with. A query has
+        no write state of its own to undo.
+        """
+        record = self.requests.get(rid)
+        if record is None or record.complete or record.request.operation != "commit":
+            return
+        published = self.pool.published(record.request.session)
+        if published is not None and published.slot != record.slot:
+            self._copy(published.slot, record.slot)
+        record.written = 0
+
+    def take_payload(self, session, transaction):
+        """Hand the buffered payload to the one forward that will write it."""
+        transaction_state = self.transaction(session, transaction)
+        payload = list(transaction_state.payload)
+        transaction_state.payload.clear()
+        return payload
+
+    def buffered_length(self, session, transaction):
+        """Tokens this transaction has accepted but not written yet."""
+        return len(self.transaction(session, transaction).payload)
 
     def fence(self, session, rid=None):
         """Retire exact IDs; late native steps become no-ops.
 
         A commit retired before its forward never wrote the transaction slot. Its
         receipt becomes aborted, so the transaction can no longer be published.
+        A buffered segment is the exception: it has no forward of its own, and
+        the publish writes its tokens, so the receipt stays applied.
         """
         for key, record in list(self.requests.items()):
             if record.request.session != session or (rid is not None and key != rid):
@@ -261,9 +331,11 @@ class WorkerSessions:
             record.lease.state = "release_pending"
             self.retiring[key] = record
             if record.request.operation == "commit" and not record.complete:
-                self.transactions[session].receipts[
-                    record.receipt
-                ] = ReceiptStatus.ABORTED
+                self.transactions[session].receipts[record.receipt] = (
+                    ReceiptStatus.APPLIED
+                    if record.buffered
+                    else ReceiptStatus.ABORTED
+                )
 
         return [
             key
@@ -285,7 +357,7 @@ class WorkerSessions:
             handles.pop()
         self.deferred_slots.pop(session, None)
 
-    def publish(self, session, transaction):
+    def validate_publish(self, session, transaction):
         transaction_state = self.transaction(session, transaction)
         if self.has_active_request(session):
             raise SessionError("Fence completed requests before publishing")
@@ -294,6 +366,18 @@ class WorkerSessions:
             for value in transaction_state.receipts.values()
         ):
             raise SessionError("Transaction has incomplete/aborted requests")
+        # Preflight every handle before native reset or partial deferred cleanup.
+        old = self.pool.published(session)
+        if old is None:
+            raise SessionError("No published MemT state to replace")
+        self.pool.require_idle(old)
+        self.pool.require_idle(transaction_state.handle)
+        for handle in self.deferred_slots.get(session, ()):
+            self.pool.require_idle(handle)
+        return transaction_state
+
+    def publish(self, session, transaction):
+        transaction_state = self.validate_publish(session, transaction)
         self.release_deferred(session)
         old = self.pool.published(session)
         self.pool.promote(session, old, transaction_state.handle, transaction)
@@ -386,6 +470,7 @@ class WorkerSessions:
             if self.residency is not None:
                 self.residency.close(session)
             self.pool.release(session)
+            self.pending_kv_reopen.pop(session, None)
             self.instances.pop(session, None)
             self.memory_read.pop(session, None)
             self.has_memory.pop(session, None)

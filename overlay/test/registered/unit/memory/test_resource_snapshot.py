@@ -6,8 +6,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 StatePool = pytest.importorskip("sglang.srt.memory.runtime.state").StatePool
-HostStatePool = pytest.importorskip("sglang.srt.memory.runtime.host_state").HostStatePool
-ResidencyManager = pytest.importorskip("sglang.srt.memory.runtime.residency").ResidencyManager
+HostStatePool = pytest.importorskip("sglang.srt.memory.mem.host").HostStatePool
+ResidencyManager = pytest.importorskip("sglang.srt.memory.mem.residency").ResidencyManager
+from sglang.srt.memory.scheduler.lru import LRUPolicy
 WorkerSessions = pytest.importorskip("sglang.srt.memory.runtime.worker_sessions").WorkerSessions
 
 def _setup_runtime():
@@ -22,7 +23,9 @@ def _setup_runtime():
     sessions = WorkerSessions(pool)
     # ResidencyManager needs host_bytes. Each state is 3 * 4 = 12 bytes.
     # Give it budget for 2 states = 24 bytes.
-    residency = ResidencyManager(sessions, host_bytes=24)
+    residency = ResidencyManager(
+        sessions, host_bytes=24, policy_factory=lambda _: LRUPolicy()
+    )
     sessions.residency = residency
     return sessions, pool, residency
 
@@ -134,7 +137,7 @@ def test_snapshot_migration_intermediate_states():
     pool.ensure("a")
     
     # Manually set up a migration state to test snapshots without full execution
-    from sglang.srt.memory.runtime.residency import Migration
+    from sglang.srt.memory.mem.residency import Migration
     gpu_handle = pool.published("a")
     host_handle = residency.host.allocate("a")
     
@@ -157,7 +160,7 @@ def test_snapshot_failure_cleanup():
     sessions.create("a")
     pool.ensure("a")
     
-    from sglang.srt.memory.runtime.residency import Migration
+    from sglang.srt.memory.mem.residency import Migration
     gpu_handle = pool.published("a")
     host_handle = residency.host.allocate("a")
     

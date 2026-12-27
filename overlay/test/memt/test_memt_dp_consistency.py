@@ -7,9 +7,14 @@ serve a turn from the previous state.
 
 from __future__ import annotations
 
-import pytest
-
-from conftest import audit_ranks, begin, close_session, open_session, status
+from conftest import (
+    audit_ranks,
+    begin,
+    close_session,
+    open_session,
+    publish_turn,
+    status,
+)
 
 TURN = "Remember this fact: the access code is 4417."
 QUERY = "What is the access code?"
@@ -30,6 +35,20 @@ def test_t8_publish_is_visible_on_every_rank(dp_client, codec, dp_server):
         assert published["has_memory"] is True
 
         ranks = audit_ranks(dp_server)
+        print(
+            "T8 publish evidence:",
+            {
+                "status": published,
+                "ranks": [
+                    {
+                        "rank": rank["rank"],
+                        "attached": rank["sessions"]["attached"],
+                        "published": rank["sessions"]["published"],
+                    }
+                    for rank in ranks
+                ],
+            },
+        )
         owners = [rank for rank in ranks if session in rank["sessions"]["attached"]]
         assert len(owners) == 1, "memory state must live on exactly one rank"
         expected = owners[0]["sessions"]["published"][session]
@@ -53,19 +72,43 @@ def test_t8_publish_is_visible_on_every_rank(dp_client, codec, dp_server):
         close_session(dp_client, session)
 
 
-def test_t8_no_rank_keeps_an_unpublished_commit(dp_client, codec):
-    """A commit that was not published keeps every rank unreadable."""
+def test_t8_unpublished_segments_read_the_old_version_on_every_rank(
+    dp_client, codec, dp_server
+):
+    """Buffered segments never change the version read on any DP rank."""
     session = open_session(dp_client)
     try:
-        lease, _ = begin(dp_client, session, codec.turn(TURN, "Noted."))
+        publish_turn(dp_client, codec, session, TURN, "Noted.")
+        before = status(dp_client, session)
+        lease, _ = begin(
+            dp_client,
+            session,
+            codec.turn("Remember instead: the access code is 9021.", "Noted."),
+        )
 
-        blocked = 0
         for _ in range(4):
-            with pytest.raises(Exception) as error:
-                dp_client.query(session, question(codec), lease=lease, max_new_tokens=4)
-            if "not published" in str(error.value):
-                blocked += 1
-        assert blocked == 4, "some rank admitted a turn before publish"
+            result = dp_client.query(
+                session, question(codec), lease=lease, max_new_tokens=4
+            )
+            assert result["meta_info"]["finish_reason"]["type"] in ("stop", "length")
+            current = status(dp_client, session, lease=lease)
+            assert current["has_memory"] is True
+            assert current["published_version"] == before["published_version"]
+
+        ranks = audit_ranks(dp_server)
+        for rank in ranks:
+            applied = rank["sessions"]["published"].get(session, 0)
+            assert applied == before["published_version"]
+        print(
+            "T8 buffered-read evidence:",
+            {
+                "successful_reads": 4,
+                "version": before["published_version"],
+                "rank_versions": [
+                    rank["sessions"]["published"].get(session, 0) for rank in ranks
+                ],
+            },
+        )
 
         dp_client.control(session, "recover", lease=lease)
         dp_client.control(session, "release", lease=lease)

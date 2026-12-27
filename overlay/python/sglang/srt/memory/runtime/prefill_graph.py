@@ -51,15 +51,31 @@ def live_prefill_tokens(batch):
     return valid
 
 
+def _veto_reason(runtime, batch):
+    """Name which MemT rule refused; the label never changes the outcome.
+
+    A write and a query are refused for different reasons, and an experiment
+    that widens admission has to show which rule was in force.
+    """
+    rids = batch.rids or []
+    records = [runtime.worker_sessions.requests.get(rid) for rid in rids]
+    if records and all(
+        record is not None and record.request.operation == "commit"
+        for record in records
+    ):
+        return ("memt_write_veto",)
+    return ("memt_query_veto",)
+
+
 def _admission_reasons(self, runtime, batch):
     """Classify a fallback for the counters; never decides the outcome.
 
     Native returns only a boolean, so the two rejection rules it documents are
     re-derived here purely to label why it said no. Order matters:
-    the MemT query veto happens before native is consulted.
+    the MemT write veto happens before native is consulted.
     """
     if not query_graph_allowed(runtime, batch, "prefill"):
-        return ("memt_query_veto",)
+        return _veto_reason(runtime, batch)
     try:
         valid = live_prefill_tokens(batch)
     except ValueError:
@@ -81,6 +97,7 @@ def install_prefill_query_guard():
     original = PrefillCudaGraphRunner.can_run_graph
     if getattr(original, "_memt_query_guard", False):
         return
+    graph_stats.install_exit_summary()
     original_load = PrefillCudaGraphRunner.load_batch
 
     @wraps(original_load)
@@ -124,7 +141,7 @@ def install_prefill_query_guard():
             return original(self, batch)
         runtime = getattr(self.model_runner.model, "memt_runtime", None)
         if runtime is not None and not query_graph_allowed(runtime, batch, "prefill"):
-            _record(self, batch, False, ("memt_query_veto",))
+            _record(self, batch, False, _veto_reason(runtime, batch))
             return False
         if runtime is not None:
             try:

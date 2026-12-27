@@ -395,7 +395,7 @@ class ShadowKV:
         )
 
     def audit(self) -> dict:
-        from sglang.srt.session.streaming_session import prefix_fingerprint
+        from sglang.srt.memory.protocol import prefix_fingerprint
 
         cache = self.memory._streaming_cache()
         slots = getattr(cache, "shadow_slots", {})

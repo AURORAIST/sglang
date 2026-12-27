@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import random
 import time
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -15,11 +16,23 @@ import aiohttp
 # continuously. Waiting here keeps the measurement comparable instead of
 # turning capacity pressure into a lane failure.
 ADMISSION_RETRY_SECONDS = 0.05
+ADMISSION_RETRY_MAX_SECONDS = 1.0
 ADMISSION_TIMEOUT_MS = 300_000
 
 
 def ms():
     return time.perf_counter() * 1000
+
+
+def admission_backoff(attempt):
+    """Wait between admission attempts, backing off so the retries queue.
+
+    A fixed 50 ms retry from forty sessions turns capacity pressure into a
+    request storm the server spends its time rejecting. Growing the interval
+    with jitter lets the session that will be admitted next in.
+    """
+    base = min(ADMISSION_RETRY_SECONDS * 1.6**attempt, ADMISSION_RETRY_MAX_SECONDS)
+    return base * random.uniform(0.5, 1.5)
 
 
 async def check_http(response):
@@ -129,7 +142,7 @@ class Engine:
 
     async def snapshot(self):
         result = {}
-        paths = {"/memt/stats": {}, "/metrics": {}}
+        paths = {"/memt/stats": {}, "/memt/vdq": {}, "/metrics": {}}
         if token := os.getenv("MEMT_AUDIT_TOKEN"):
             paths["/memt/audit"] = {"x-memt-audit-token": token}
         for path, headers in paths.items():
@@ -173,11 +186,27 @@ class Session:
             epoch=self.engine.caps["epoch"],
             **fields,
         )
-        async with self.engine.http.post(
-            self.engine.url + "/memt/control", json=payload
-        ) as response:
-            await check_http(response)
-            result = await response.json()
+        # A slot-bound action (create/acquire) is answered with 429 while every
+        # GPU slot is taken. That is this session queueing for capacity, so it
+        # waits here instead of failing the lane.
+        deadline = ms() + ADMISSION_TIMEOUT_MS
+        attempt = 0
+        while True:
+            async with self.engine.http.post(
+                self.engine.url + "/memt/control", json=payload
+            ) as response:
+                if response.status == 429:
+                    await response.text()
+                    if ms() > deadline:
+                        raise RuntimeError(
+                            f"Timed out waiting for a GPU slot: {action}"
+                        )
+                    await asyncio.sleep(admission_backoff(attempt))
+                    attempt += 1
+                    continue
+                await check_http(response)
+                result = await response.json()
+            break
         if not isinstance(result, dict) or result.get("error"):
             raise RuntimeError(f"Failed control operation {action}")
         return result
@@ -276,12 +305,51 @@ class Session:
             "memt_transaction": transaction,
         }
 
-    async def query(self, ids, limit, *, top_logprobs_num=0):        # Time to first token is reported from the attempt that actually ran, so
+    async def run_versions(self, turns):
+        """Serve known turns under the current lease. Budgets start together.
+
+        Each tuple contains input ids, decode limit, commit segments and a
+        first-token budget in ms. Supply estimates only for available work.
+        """
+        if not 1 <= len(turns) <= 8:
+            raise ValueError("expected 1..8 known turns")
+        for i, (ids, limit, segments, due) in enumerate(turns):
+            if (not ids or type(limit) is not int or not 1 <= limit <= 65536
+                    or type(due) is not int or not 1 <= due <= 600000
+                    or (i + 1 < len(turns) and not segments)
+                    or any(not seg for seg in segments)
+                    or sum(map(len, segments)) > 1048576):
+                raise ValueError("invalid version chain")
+        version = (await self.control("status"))["published_version"]
+        start = ms()
+        results = []
+        for i, (ids, limit, segments, due) in enumerate(turns):
+            def remaining():
+                elapsed = ms() - start
+                return [[version+j, len(q), n, sum(map(len, writes)),
+                         max(1, int(budget-elapsed))]
+                        for j,(q,n,writes,budget) in enumerate(turns[i:])]
+            response = await self.query(ids, limit, plan=remaining)
+            results.append(response)
+            if segments:
+                await self.commit(segments, plan=remaining)
+                published = (await self.control("status"))["published_version"]
+                if published != version + 1:
+                    raise RuntimeError("unexpected published version, stopping plan")
+                version = published
+        return results
+
+
+    async def query(self, ids, limit, *, top_logprobs_num=0, plan=None):
+        # Time to first token is reported from the attempt that actually ran, so
         # the wait for a slot is a separate number instead of inflating latency.
         start = ms()
+        waits = 0
         while True:
             attempt = ms()
             payload = self.payload(ids, limit=limit)
+            if plan is not None:
+                payload["memt_plan"] = plan()
             payload["return_logprob"] = top_logprobs_num > 0
             payload["top_logprobs_num"] = top_logprobs_num
             async with self.engine.http.post(
@@ -291,7 +359,8 @@ class Session:
                     await response.text()
                     if ms() - start > ADMISSION_TIMEOUT_MS:
                         raise RuntimeError("Timed out waiting for a GPU slot")
-                    await asyncio.sleep(ADMISSION_RETRY_SECONDS)
+                    await asyncio.sleep(admission_backoff(waits))
+                    waits += 1
                     continue
                 await check_http(response)
                 terminal, metrics = await read_stream(
@@ -300,19 +369,26 @@ class Session:
             metrics["admission_wait_ms"] = round(attempt - start, 3)
             return terminal, metrics
 
-    async def commit(self, segments, *, abort=False):
+    async def commit(self, segments, *, abort=False, plan=None):
         tx = uuid4().hex
         await self.control("begin", transaction=tx)
         try:
             for ids in segments:
                 payload = self.payload(ids, transaction=tx)
+                if plan is not None:
+                    payload["memt_plan"] = plan()
+                deadline = ms() + ADMISSION_TIMEOUT_MS
+                waits = 0
                 while True:
                     async with self.engine.http.post(
                         self.engine.url + "/generate", json=payload
                     ) as response:
                         if response.status == 429:
                             await response.text()
-                            await asyncio.sleep(ADMISSION_RETRY_SECONDS)
+                            if ms() > deadline:
+                                raise RuntimeError("Timed out waiting for a GPU slot")
+                            await asyncio.sleep(admission_backoff(waits))
+                            waits += 1
                             continue
                         await check_http(response)
                         check_result(await response.json(), payload["rid"])
@@ -332,6 +408,7 @@ class Session:
         expected = "aborted" if abort else "published"
         if result.get("transaction") != tx or result.get("status") != expected:
             raise RuntimeError(f"Unconfirmed {expected} for {tx}")
+        return result
 
     async def kv_reset(self):
         """Drop this session's physical KV and keep its memory resident.

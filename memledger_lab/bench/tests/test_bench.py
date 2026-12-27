@@ -16,8 +16,10 @@ from unittest.mock import patch
 
 # Bench business modules live in ../python; keep tests out of that directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import bench
+import pipeline
+import runner
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from report import compare, summary
@@ -75,9 +77,15 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # A 500-row trace ships next to the tests, so the suite needs no
+        # prepared corpus on disk; MEMT_TRACE_ROOT still selects a real one.
         self.trace = (
-            Path(__file__).resolve().parents[4]
-            / "1211/dataset/traces/nano500"
+            Path(
+                os.environ.get(
+                    "MEMT_TRACE_ROOT", Path(__file__).resolve().parent / "traces"
+                )
+            )
+            / "nano500"
         )
         self.probe = json.loads((self.trace / "probe.json").read_text())
         self.states = {}
@@ -212,7 +220,7 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
     async def execute(self, command, name, *extra):
         folder = self.root / name
         args = [
-            "bench.py",
+            "pipeline.py",
             command,
             "--trace",
             str(self.trace),
@@ -242,9 +250,42 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
             ),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            code = await bench.run(bench.arguments())
+            code = await runner.run(pipeline.arguments())
         self.assertEqual(self.states, {})
         return code, folder
+
+    async def test_timeline_replay(self):
+        flags = ["--timeline", "--profile", "small", "--speedup", "1000000",
+                 "--sessions-per-day", "quiet=2,medium=2,heavy=2,deferred=2",
+                 "--turn-interval-ms", "1", "--max-lanes", "2"]
+        code, folder = await self.execute("run", "timeline", *flags)
+        self.assertEqual(code, 0)
+        plans = list(read_rows(folder / "plan.jsonl"))
+        self.assertEqual(len(plans), 10)
+        self.assertEqual(len({p["tenant"] for p in plans}), 5)
+        self.assertEqual(len({p["source"] for p in plans}), 10)
+        code, replay = await self.execute("run", "timeline-copy", "--plan", str(folder))
+        self.assertEqual(code, 0)
+        stats = summary(replay)[0]
+        self.assertEqual(stats["timeline_sessions_completed"], 10)
+        self.assertEqual(stats["timeline_queries_unfinished"], 0)
+        self.assertTrue((replay / "minutes.csv").exists())
+
+    async def test_revisit_version_and_time_axis(self):
+        code, folder = await self.execute("run", "returns", "--timeline",
+            "--profile", "small", "--speedup", "10000000", "--arrival", "burst",
+            "--turn-interval-ms", "1", "--commit-every", "1", "--revisit-ms", "10",
+            "--sessions-per-day", "quiet=1,medium=1,heavy=1,deferred=1")
+        self.assertEqual(code, 0)
+        events = list(read_rows(folder / "events.jsonl"))
+        returns = [r for r in events if r.get("revisit_ms")]
+        self.assertTrue(returns)
+        for r in returns:
+            self.assertGreaterEqual(r["idle_ms"], 9.99)
+            self.assertEqual(r["resume_version"], 1)
+            self.assertTrue(any(e["session"]==r["session"] and e.get("published_version")==1 for e in events))
+        self.assertTrue((folder / "plots/time.csv").exists())
+        self.assertIn("time_s", (folder / "plots/time.csv").read_text())
 
     async def test_probe_abort_and_lost_ack(self):
         self.fault = "ack"
@@ -277,7 +318,8 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
         code, folder = await self.execute("run", "failed")
         self.assertEqual(code, 1)
         row = summary(folder)[0]
-        self.assertEqual(row["failures"], 6)
+        # Every lane loses its stream, and a lost stream is never a query.
+        self.assertEqual(row["failures"], len(list(read_rows(folder / "plan.jsonl"))))
         self.assertEqual(row["queries"], 0)
         self.assertGreater(row["skipped"], 0)
 

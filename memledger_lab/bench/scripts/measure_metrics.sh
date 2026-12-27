@@ -25,7 +25,7 @@ cd "$SCRIPT_DIR/.."
 
 PY="${SHADOW_PY:-$SCRIPT_DIR/../../../.venvs/memtsglang/bin/python}"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
-TRACE_ROOT="${MEMT_TRACE_ROOT:-$PROJECT_ROOT/1211/dataset/traces}"
+TRACE_ROOT="${MEMT_TRACE_ROOT:-$PROJECT_ROOT/dataset/traces}"
 MODEL="${MEMT_MODEL:-$PROJECT_ROOT/models/MemT-1.0-Nano}"
 OUT="${MEMT_OUT:-$PROJECT_ROOT/experiment-runs/metrics/$(date +%Y%m%d_%H%M%S)}"
 PORT="${MEMT_PORT:-30000}"
@@ -153,9 +153,9 @@ measure_ttft() {
         esac
         start_server "$log" "${envs[@]}"
         fresh "$dir"; mkdir -p "$dir"
-        "$PY" python/bench.py probe --url "$URL" --trace "$TRACE_ROOT/nano500" --out "$dir/probe" \
+        "$PY" ../pipeline.py probe --url "$URL" --trace "$TRACE_ROOT/nano500" --out "$dir/probe" \
             || echo "[metrics] probe failed for $arm (continuing)"
-        "$PY" python/bench.py run --url "$URL" --trace "$TRACE_ROOT/nano5000" --profile "$profile" \
+        "$PY" ../pipeline.py run --url "$URL" --trace "$TRACE_ROOT/nano5000" --profile "$profile" \
             --waves "$WAVES" --bursts "$bursts" --burst-tokens "${BURST_TOKENS:-8192}" \
             --quiet-ms "$quiet_ms" --heavy-ms "$heavy_ms" --deferred-ms "$deferred_ms" \
             --output-tokens 64 --label "$arm" --out "$dir/run"
@@ -189,7 +189,7 @@ measure_recovery() {
             MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-131072}" \
             PREFILL_TOKENS=16384 MAX_RUNNING=8 "${envs[@]}"
         fresh "$dir"; mkdir -p "$dir"
-        "$PY" python/bench.py run --url "$URL" --trace "$TRACE_ROOT/nano5000" --profile "$profile" \
+        "$PY" ../pipeline.py run --url "$URL" --trace "$TRACE_ROOT/nano5000" --profile "$profile" \
             --waves "$WAVES" --output-tokens 64 --label "$arm" --out "$dir/run" \
             --measure-recovery
     done
@@ -210,7 +210,7 @@ measure_quality() {
         esac
         start_server "$log" MEMT_MAX_SESSIONS="${SESSIONS:-8}" "${envs[@]}"
         fresh "$dir"; mkdir -p "$dir"
-        "$PY" python/bench.py quality --url "$URL" --trace "$TRACE_ROOT/nano500" \
+        "$PY" ../pipeline.py quality --url "$URL" --trace "$TRACE_ROOT/nano500" \
             --limit "${QUALITY_LIMIT:-0}" --label "$mode" --out "$dir/run"
     done
     echo "[metrics] quality done: $OUT/quality"
@@ -227,7 +227,7 @@ measure_chunks() {
             start_server "$log" "${base[@]}" CHUNKED_PREFILL_SIZE="$block" \
                 MEMT_MAX_INFLIGHT_COMMITS="$depth"
             fresh "$dir"; mkdir -p "$dir"
-            "$PY" python/bench.py run --url "$URL" --trace "$TRACE_ROOT/nano5000" --profile main \
+            "$PY" ../pipeline.py run --url "$URL" --trace "$TRACE_ROOT/nano5000" --profile main \
                 --waves "${WAVES:-2}" --bursts "${BURSTS:-6}" \
                 --burst-tokens "${BURST_TOKENS:-12288}" --output-tokens 64 \
                 --label "$arm" --out "$dir/run"
@@ -276,4 +276,3 @@ case "$ITEM" in
 esac
 
 echo "[metrics] finished: $OUT"
-echo "[metrics] summarize: $PY python/metric_table.py $OUT"

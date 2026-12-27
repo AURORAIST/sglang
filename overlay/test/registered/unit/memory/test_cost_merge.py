@@ -8,7 +8,7 @@ ratios from the summed primitives instead of adding them rank by rank.
 from sglang.srt.ledger.cost.ledger import ResourceLedger
 from sglang.srt.ledger.events.schema import RecomputeReason
 from sglang.srt.ledger.models.unified import UnifiedCostModel
-from sglang.srt.memory.runtime.stats import merge_stats
+from sglang.srt.memory.ledger.stats import merge_stats
 
 
 def _payload(with_prefill):

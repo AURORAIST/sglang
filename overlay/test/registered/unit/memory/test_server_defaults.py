@@ -45,6 +45,15 @@ def test_chunked_prefill_is_disabled_for_memory_models(monkeypatch):
     assert __import__("os").environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "sglang.srt.models.memt"
 
 
+def test_query_chunks_keep_chunked_prefill_when_enabled(monkeypatch):
+    monkeypatch.delenv("SGLANG_EXTERNAL_MODEL_PACKAGE", raising=False)
+    monkeypatch.setenv("MEMT_EXPERIMENT_QUERY_CHUNKS", "1")
+    args = memory_args(chunked_prefill_size=4096)
+
+    assert config.apply_server_defaults(args) is True
+    assert args.chunked_prefill_size == 4096
+
+
 def test_an_explicit_model_package_is_not_overridden(monkeypatch):
     monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "other.models")
     args = memory_args()

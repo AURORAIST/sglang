@@ -1,0 +1,111 @@
+"""One GPU only. Guard exact ownership and restore the previously idle configuration."""
+from pathlib import Path
+import subprocess as sp,os,sys,json,signal,time,urllib.request,hashlib,socket,fcntl
+root=Path(__file__).resolve().parents[3]
+lab=root/'memledger_lab'
+b=lab/'bench/tests'
+prior=lab/'results/pause256/observe86'
+d=lab/'results/target259'
+port=31603
+def get(port,endpoint):
+    with urllib.request.urlopen(f'http://127.0.0.1:{port}/memt/'+endpoint,timeout=4) as f:return json.load(f)
+def gpu():
+    return sp.check_output(['nvidia-smi','-i','4','--query-compute-apps=pid','--format=csv,noheader,nounits'],text=True,timeout=8).split()
+def wait_free():
+    for _ in range(25):
+        if not gpu():return
+        time.sleep(1)
+    raise RuntimeError('GPU 4 still has a process. No additional launch.')
+def verify(home,pid,rank):
+    for i in (pid,rank):
+        proc=Path('/proc')/str(i)
+        assert proc.stat().st_uid==os.getuid() and (proc/'cwd').resolve()==home.resolve()
+        assert (proc/'comm').read_text().startswith('sglang')
+    assert int(next(l.split()[1] for l in Path('/proc/%s/status'%rank).read_text().splitlines() if l.startswith('PPid:')))==pid
+    assert gpu()==[str(rank)]
+def start(home,cfg,marker):
+    assert cfg['CUDA_VISIBLE_DEVICES']=='4' and cfg['TP_SIZE']=='1'
+    home.mkdir(exist_ok=False);(home/'state').mkdir()
+    cfg=dict(cfg,MEMT_STATE_DIRECTORY=str(home/'state'))
+    (home/'config.json').write_text(json.dumps(cfg,indent=2))
+    assert not gpu()
+    with (home/'server.log').open('x') as f:
+        srv=sp.Popen(['bash',str(lab/'bench/scripts/start_nano.sh'),str(root.parent/'models/MemT-1.0-Nano'),
+            '--host','127.0.0.1','--log-level','warning'],cwd=home,env=dict(os.environ,**cfg),
+            stdin=sp.DEVNULL,stdout=f,stderr=sp.STDOUT,start_new_session=True)
+    (home/'pid').write_text(str(srv.pid))
+    print('launch',home.name,srv.pid,flush=True)
+    return srv
+def ready(home,proc,port,marker):
+    end=time.monotonic()+335
+    while time.monotonic()<end:
+        if proc.poll() is not None:raise RuntimeError('failed startup: '+home.name)
+        if (home/marker).is_file():
+            try:
+                if get(port,'capabilities'):break
+            except Exception:pass
+        time.sleep(2)
+    else:raise TimeoutError('service readiness')
+    rank=int((home/marker).read_text())
+    verify(home,proc.pid,rank)
+    print('ready',home.name,rank,flush=True)
+    return rank
+def run():
+    cfg=json.loads((prior/'config.json').read_text())
+    assert cfg['MEMT_PORT']=='31599' and cfg['CUDA_VISIBLE_DEVICES']=='4' and cfg['TP_SIZE']=='1'
+    assert int((prior/'pid').read_text())==1368244 and int((prior/'rank0.ready').read_text())==1368444
+    assert hashlib.sha256((lab/'results/pause256/plan/plan.jsonl').read_bytes()).hexdigest()=='cf341e61b242d0db3d21309594b926db3fa1c80378bb9b3a813434c737651f05'
+    with socket.socket() as s:s.bind(('127.0.0.1',port))
+    trial=d/'trial';resident=d/'resident'
+    assert not trial.exists() and not resident.exists()
+    verify(prior,1368244,1368444)
+    assert not get(31599,'stats')['sessions']
+    tcfg=dict(cfg,MEMT_PORT=str(port),MEMT_TRACE259=str(trial),PYTHONPATH=str(b/'observe259')+':'+str(b))
+    tcfg.pop('MEMT_OBSERVE_256',None)
+    verify(prior,1368244,1368444)
+    assert not get(31599,'stats')['sessions']
+    proc=None
+    os.kill(1368244,signal.SIGTERM)
+    print('stopping idle resident 1368244 on 4',flush=True)
+    try:
+        for _ in range(75):
+            if not Path('/proc/1368444').exists() and not Path('/proc/1368244').exists():break
+            time.sleep(.5)
+        assert not Path('/proc/1368444').exists() and not Path('/proc/1368244').exists()
+        wait_free()
+        proc=start(trial,tcfg,'rank.ready')
+        rank=ready(trial,proc,port,'rank.ready')
+        for label in ('natural_target','natural_poll'):
+            verify(trial,proc.pid,rank)
+            assert not get(port,'stats')['sessions']
+            (trial/'mode').write_text(label)
+            z=(trial/'server.log').stat().st_size
+            print('begin',time.time(),label,flush=True)
+            with (trial/(label+'.log')).open('x') as f:
+                r=sp.run([sys.executable,'-B',str(b/'client259.py'),str(trial),label],stdin=sp.DEVNULL,stdout=f,stderr=sp.STDOUT,timeout=265)
+            if r.returncode:raise RuntimeError(label+' failed')
+            time.sleep(.5)
+            with (trial/'server.log').open('rb') as f:
+                f.seek(z);warnings=sum(b'but the state was deleted' in l for l in f)
+            fen=json.loads((trial/(label+'.fences.json')).read_text())
+            client=json.loads((trial/(label+'.client.json')).read_text())
+            assert len(fen)==len(client['records'])==len(client['release'])==164
+            assert all(v['trace'] is not None for v in fen.values())
+            assert len(get(port,'stats')['sessions'])==0
+            print('completed',time.time(),label,client['counts'],warnings,flush=True)
+            (trial/(label+'.warnings')).write_text(str(warnings))
+    finally:
+        if proc and proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=80)
+        if Path('/proc/1368244').exists():raise RuntimeError('prior service still present')
+        wait_free()
+        newcfg=dict(cfg,MEMT_OBSERVE_256=str(resident))
+        new=start(resident,newcfg,'rank0.ready')
+        ready(resident,new,31599,'rank0.ready')
+        print('restored',get(31599,'capabilities').get('protocol'),flush=True)
+if __name__=='__main__':
+    d.mkdir(parents=True,exist_ok=True)
+    with (d/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        run()

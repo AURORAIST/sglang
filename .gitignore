@@ -1,4 +1,5 @@
 # Corpora and generated traces are data, not source: keep them out of git so
-# cloning/copying the code never pulls multi-gigabyte files.
-dataset/
+# cloning/copying the code never pulls multi-gigabyte files.  The dataset rule
+# is root-only: the source package memledger_lab/dataset/ is code.
+/dataset/
 memt-state/

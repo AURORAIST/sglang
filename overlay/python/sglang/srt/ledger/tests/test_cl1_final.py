@@ -1,27 +1,31 @@
-import unittest
-import time
-import threading
-import os
 import json
-from unittest.mock import MagicMock, patch
+import os
 import sys
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
 
-# Add project root to sys.path
-sys.path.append("/home/lxy/infra/1211/1211/sglang-0.5.16/python")
-
-# Mock dependencies aggressively to avoid importing sglang.__init__
+# Importing the ledger components below drags in torch, numpy and the whole
+# server, so this file mocks the heavy dependencies. The mocks are installed only
+# around that import and removed immediately afterwards: leaving them in
+# sys.modules makes every later test in the same pytest session run against a
+# MagicMock numpy, and pytest's own ``approx`` then dies on ``isinstance(val,
+# np.bool_)``.
 modules_to_mock = [
     'numpy', 'torch', 'tqdm', 'fastapi', 'requests', 'triton', 'transformers',
     'aiohttp', 'uvicorn', 'pydantic', 'psutil', 'msgspec', 'pybase64', 'rich',
     'sglang.srt.utils.hf_transformers_patches', 'sglang.srt.utils', 'sglang.srt.utils.common',
-    'sglang.srt.constants', 'sglang.srt.memory.control', 'sglang.srt.memory.runtime.stats',
+    'sglang.srt.constants', 'sglang.srt.memory.control', 'sglang.srt.memory.ledger.stats',
     'sglang.lang.api', 'sglang.lang.backend.base_backend', 'sglang.lang.interpreter',
     'sglang.srt.managers.io_struct', 'sglang.srt.sampling.sampling_params',
     'sglang.srt.session.streaming_session', 'sglang.lang.backend.runtime_endpoint',
     'sglang.srt.managers.schedule_batch', 'sglang.utils'
 ]
 
+_saved = {}
 for mod in modules_to_mock:
+    _saved[mod] = sys.modules.get(mod)
     sys.modules[mod] = MagicMock()
 
 # Specifically for torch
@@ -29,17 +33,23 @@ mock_torch = MagicMock()
 mock_torch.cuda.is_available.return_value = True
 mock_torch.cuda.memory_allocated.return_value = 5000
 mock_torch.cuda.memory_reserved.return_value = 10000
+_saved.setdefault('torch.cuda', sys.modules.get('torch.cuda'))
 sys.modules['torch'] = mock_torch
 sys.modules['torch.cuda'] = mock_torch.cuda
 
 # Do NOT mock sglang parents, as it blocks subpackage loading.
-# Instead, ensure the path is correct and only mock the leaf modules that fail.
-
-# Now import the ledger components
-from sglang.srt.ledger.events.schema import ResourceType, CostCategory, CostEvent
-from sglang.srt.ledger.events.recorder import recorder, EventRecorder
-from sglang.srt.ledger.cost.space import SpaceCostTracker
-from sglang.srt.ledger.state.collector import StateCollector
+# Instead, only mock the leaf modules that fail to import.
+try:
+    from sglang.srt.ledger.events.schema import ResourceType, CostCategory, CostEvent
+    from sglang.srt.ledger.events.recorder import recorder, EventRecorder
+    from sglang.srt.ledger.cost.space import SpaceCostTracker
+    from sglang.srt.ledger.state.collector import StateCollector
+finally:
+    for mod, previous in _saved.items():
+        if previous is None:
+            sys.modules.pop(mod, None)
+        else:
+            sys.modules[mod] = previous
 
 class TestCL1Final(unittest.TestCase):
     def setUp(self):

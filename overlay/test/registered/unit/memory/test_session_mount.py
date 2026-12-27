@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from sglang.srt.memory.mount import SessionMemory
+from sglang.srt.memory.mount import SessionMemory, _install_commit_write_window
 
 
 class FakePool:
@@ -54,9 +54,20 @@ class FakeController:
     def __contains__(self, session_id: str) -> bool:
         return session_id in self.sessions
 
+    def get(self, session_id: str):
+        return self.sessions.get(session_id)
+
     def open(self, recv_req):
         self.opened.append(recv_req.session_id)
-        self.sessions[recv_req.session_id] = object()
+        # The native session before its first request: no req nodes, so the
+        # shadow warm-up sees a zero-length prefix instead of reading KV state.
+        self.sessions[recv_req.session_id] = SimpleNamespace(
+            req_nodes={},
+            committed_origin_len=0,
+            _inflight=False,
+            last_active_time=0.0,
+            prefix_token_ids=None,
+        )
         return SimpleNamespace(session_id=recv_req.session_id, success=True)
 
     def close(self, recv_req):
@@ -449,3 +460,71 @@ def test_publish_reset_does_not_end_the_session(monkeypatch):
     assert result["ok"] is True
     assert memory.handles("s1") is True
     assert memory.version("s1") == 1
+
+
+def test_commit_chunk_yields_one_turn_to_decode(monkeypatch):
+    """A continuing write alternates with decode, then resumes next turn."""
+
+    class FakeScheduler:
+        def get_new_batch_prefill(self, running_batch):
+            return "native-prefill"
+
+    scheduler = FakeScheduler()
+    commit = SimpleNamespace(rid="memt|s1|commit:4000|nonce")
+    extend = SimpleNamespace(is_extend=lambda: True)
+    decode = SimpleNamespace(is_extend=lambda: False)
+    running = SimpleNamespace(
+        is_empty=lambda: False,
+        is_prefill_only=False,
+    )
+    scheduler.last_batch = SimpleNamespace(
+        forward_mode=extend,
+        chunked_req=commit,
+        # Native has already removed the paused write from this list.
+        reqs=[],
+    )
+
+    _install_commit_write_window(scheduler)
+    plan = scheduler.get_new_batch_prefill(running)
+    assert plan.batch_to_run is None
+    assert plan.running_batch is running
+
+    scheduler.last_batch = SimpleNamespace(forward_mode=decode, chunked_req=None)
+    assert scheduler.get_new_batch_prefill(running) == "native-prefill"
+
+    scheduler.last_batch = SimpleNamespace(forward_mode=extend, chunked_req=None)
+    assert scheduler.get_new_batch_prefill(running) == "native-prefill"
+
+    idle = SimpleNamespace(is_empty=lambda: True, is_prefill_only=False)
+    scheduler.last_batch = SimpleNamespace(forward_mode=extend, chunked_req=commit)
+    assert scheduler.get_new_batch_prefill(idle) == "native-prefill"
+
+    query = SimpleNamespace(rid="memt|s1|query:4000|nonce")
+    scheduler.last_batch = SimpleNamespace(
+        forward_mode=extend, chunked_req=query, reqs=[]
+    )
+    plan = scheduler.get_new_batch_prefill(running)
+    assert plan.batch_to_run is None
+    assert plan.running_batch is running
+
+    # A small query that finished in one prefill step still yields once before
+    # the scheduler admits the next waiting prefill.
+    finished = SimpleNamespace(
+        forward_mode=extend,
+        chunked_req=None,
+        reqs=[SimpleNamespace(rid="memt|s1|query:39|nonce")],
+        _memt_prefill=True,
+    )
+    scheduler.last_batch = finished
+    plan = scheduler.get_new_batch_prefill(running)
+    assert plan.batch_to_run is None
+    assert plan.running_batch is running
+
+    # Scheduler-level marker also survives native batch copies.
+    copied = SimpleNamespace(forward_mode=extend, chunked_req=None, reqs=[])
+    scheduler.last_batch = copied
+    scheduler._memt_prefill_pending = True
+    plan = scheduler.get_new_batch_prefill(running)
+    assert plan.batch_to_run is None
+    assert scheduler._memt_prefill_pending is False
+

@@ -33,11 +33,26 @@ def control_timeout_seconds():
     return value
 
 
+# L1: the three pools a deployment declares up front. Resident slots hold the
+# published working set on the GPU and are the hard cap (a GPU state byte budget
+# may only shrink them), candidate slots bound in-flight transactions, host slots
+# are the minimum cold/replica/restore-scratch tier (raised when the session
+# count needs more), and kv_units is the minimum native KV capacity validated at
+# startup — not a per-session reservation or a runtime cap. Defaults are the 196
+# single-card calibration (21/2/21/3477); they are configuration, never derived
+# from the model or the workload.
+TRI_POOL_FIELDS = ("resident_slots", "candidate_slots", "host_slots", "kv_units")
+
+
 @dataclass(frozen=True)
 class RuntimeConfig:
     max_sessions_per_rank: int = 1
     max_inflight_commits_per_rank: int = 1
     min_kv_tokens: int = 1
+    resident_slots: int = 21
+    candidate_slots: int = 2
+    host_slots: int = 21
+    kv_units: int = 3477
 
     def __post_init__(self):
         for field in fields(self):
@@ -46,6 +61,27 @@ class RuntimeConfig:
                 raise ValueError(
                     f"memt_runtime.{field.name} must be a positive integer"
                 )
+        # Only automatic tiering may oversubscribe logical sessions. The
+        # candidate pool always bounds concurrent transactions.
+        if self.max_sessions_per_rank > self.resident_slots and not (
+            lazy_slots_enabled() and auto_eviction_enabled()
+        ):
+            raise ValueError(
+                "memt_runtime.resident_slots is the hard cap on session slots: "
+                f"max_sessions_per_rank={self.max_sessions_per_rank} > "
+                f"resident_slots={self.resident_slots}"
+            )
+        if self.max_inflight_commits_per_rank > self.candidate_slots:
+            raise ValueError(
+                "memt_runtime.candidate_slots is the hard cap on concurrent "
+                "commits: max_inflight_commits_per_rank="
+                f"{self.max_inflight_commits_per_rank} > "
+                f"candidate_slots={self.candidate_slots}"
+            )
+
+    def pools(self) -> dict:
+        """The declared tri-pool shape, as reported by /memt/capabilities."""
+        return {name: getattr(self, name) for name in TRI_POOL_FIELDS}
 
     @classmethod
     def from_hf_config(cls, hf_config) -> "RuntimeConfig":
@@ -61,7 +97,10 @@ class RuntimeConfig:
         if not isinstance(value, Mapping):
             raise ValueError("HF config requires a top-level memt_runtime object")
         expected = {field.name for field in fields(cls)}
-        missing, unknown = expected - value.keys(), value.keys() - expected
+        # The tri-pool shape is optional so existing deployments keep working;
+        # everything else stays mandatory.
+        required = expected - set(TRI_POOL_FIELDS)
+        missing, unknown = required - value.keys(), value.keys() - expected
         if missing or unknown:
             raise ValueError(
                 "Invalid memt_runtime fields: "
@@ -72,16 +111,9 @@ class RuntimeConfig:
 
 MIGRATION_ACTIONS = frozenset({"evict", "restore", "ensure_gpu", "make_gpu_room"})
 
-# Memory management policy. ``lru`` is the standard least-recently-used;
-# ``economic`` uses the cost ledger (rho/net benefit) to rank sessions.
-POLICIES = frozenset({"lru", "economic"})
 
-
-def memory_policy():
-    value = os.environ.get("MEMT_POLICY", "lru").strip().lower()
-    if value not in POLICIES:
-        raise ValueError("MEMT_POLICY must be 'lru' or 'economic'")
-    return value
+# The victim-ranking policy and its knobs live in ``memory.params``; this module
+# only keeps the runtime toggles that gate the tier manager itself.
 
 
 # Slot allocation policy. ``lazy`` allocates a Published GPU slot on first use and
@@ -111,16 +143,67 @@ def host_capacity_bytes():
     return value
 
 
-def gpu_published_slots(logical_sessions):
+def gpu_state_budget_bytes():
+    """Storage the published tier may hold, in bytes; 0 means uncapped."""
+    raw = os.environ.get("MEMT_MAX_GPU_STATE_BYTES", "").strip()
+    if not raw:
+        return 0
+    value = int(raw)
+    if value < 0:
+        raise ValueError("MEMT_MAX_GPU_STATE_BYTES must be nonnegative")
+    return value
+
+
+def effective_resident_slots(resident_slots, session_bytes):
+    """Resolve the worker's resident pool: declared is the hard cap.
+
+    A GPU state byte budget may only shrink the pool (a deployment can give
+    the tier less storage than its slot count implies), never grow it past
+    ``resident_slots``.
+    """
+    if type(resident_slots) is not int or resident_slots < 1:
+        raise ValueError("resident_slots must be a positive integer")
+    if session_bytes is not None and (
+        type(session_bytes) is not int or session_bytes < 1
+    ):
+        raise ValueError("session_bytes must be a positive integer")
+    budget = gpu_state_budget_bytes()
+    if not budget or not session_bytes:
+        return resident_slots
+    return min(resident_slots, max(1, budget // session_bytes))
+
+
+def gpu_published_slots(logical_sessions, resident_slots=None, session_bytes=None):
     if not lazy_slots_enabled():
-        # The baseline keeps one published slot per logical session.
-        return logical_sessions
-    slots = int(os.environ.get("MEMT_MAX_GPU_PUBLISHED_SLOTS", str(logical_sessions)))
-    if not 1 <= slots <= logical_sessions:
-        raise ValueError(
-            "MEMT_MAX_GPU_PUBLISHED_SLOTS is outside the logical session limit"
-        )
-    return slots
+        # The baseline keeps one published slot per logical session, capped by
+        # the resident pool L1 declares.
+        if resident_slots is None:
+            return logical_sessions
+        return min(logical_sessions, resident_slots)
+    cap = (
+        logical_sessions
+        if resident_slots is None
+        else min(logical_sessions, resident_slots)
+    )
+    slots = None
+    declared = os.environ.get("MEMT_MAX_GPU_PUBLISHED_SLOTS", "").strip()
+    if declared:
+        slots = int(declared)
+        if not 1 <= slots <= logical_sessions:
+            raise ValueError(
+                "MEMT_MAX_GPU_PUBLISHED_SLOTS is outside the logical session limit"
+            )
+    budget = gpu_state_budget_bytes()
+    if budget and session_bytes:
+        # A byte budget lowers the published slot count; it can never raise it
+        # above the declared resident pool.
+        fits = max(1, budget // session_bytes)
+        slots = fits if slots is None else min(slots, fits)
+    if slots is None:
+        slots = cap
+    # The resident pool is the hard cap on published slots, whatever the
+    # environment asks for.
+    return min(slots, cap)
 
 
 def auto_eviction_enabled():

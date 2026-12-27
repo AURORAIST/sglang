@@ -32,6 +32,9 @@ MODELS_DIR = (
     / "memt"
     / "common"
 )
+DEBUG_DIR = (
+    Path(__file__).resolve().parents[4] / "python" / "sglang" / "srt" / "debug"
+)
 MEMORY_MODULES = (
     "counts",
     "policy",
@@ -91,6 +94,13 @@ for _package in (
 ):
     _stub_package(_package)
 _load_path("sglang.srt.models.memt.common.hf_config", MODELS_DIR / "hf_config.py")
+
+# The eager executor emits opt-in probes on every step. The probe file is
+# stdlib-only, so it is loaded by path instead of importing the torch-bearing
+# debug package.
+_stub_package("sglang.srt.debug")
+_load_path("sglang.srt.debug.probe", DEBUG_DIR / "probe.py")
+sys.modules["sglang.srt.debug"].probe = sys.modules["sglang.srt.debug.probe"]
 
 # The runtime now lives in-tree as sglang.srt.memory.{protocol,runtime}, so the
 # stub package points at the real directory for those subpackages to resolve.

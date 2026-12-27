@@ -4,7 +4,7 @@ A hit rate alone cannot separate "the cache worked" from "the cache was thrown
 away and rebuilt"; the reset count is what tells them apart.
 """
 
-from sglang.srt.memory.runtime.stats import MemoryStatsRegistry
+from sglang.srt.memory.ledger.stats import MemoryStatsRegistry
 
 
 def test_kv_resets_are_counted_separately_from_commits():

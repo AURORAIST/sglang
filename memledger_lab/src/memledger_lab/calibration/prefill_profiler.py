@@ -14,7 +14,7 @@ measurement is skipped rather than approximated when either is missing.
 
 The endpoint speaks the same wire protocol as ``memt_client`` (``/memt/control``
 plus ``memt|session|operation|nonce`` RIDs). It is re-implemented here with the
-standard library so this package keeps no dependency on the platform tree.
+standard library so this package keeps no dependency on the replay harness.
 """
 
 from __future__ import annotations

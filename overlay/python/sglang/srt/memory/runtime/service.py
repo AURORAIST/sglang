@@ -1,6 +1,7 @@
 """Tokenizer-owned leases and worker-confirmed transactions on one server."""
 
 import asyncio
+import heapq
 import logging
 from dataclasses import dataclass, field
 from time import monotonic, monotonic_ns
@@ -22,7 +23,7 @@ from sglang.srt.memory.protocol import (
     validate_payload,
     validate_session_id,
 )
-from sglang.srt.memory.runtime.stats import merge_stats
+from sglang.srt.memory.ledger.stats import merge_stats
 from sglang.srt.memory.runtime.tenancy import TenantDirectory, ensure_owner
 from sglang.srt.memory.runtime.config import (
     MAX_CONTROL_ARGUMENT_LENGTH,
@@ -32,8 +33,102 @@ from sglang.srt.memory.runtime.config import (
     auto_eviction_enabled,
     host_capacity_bytes,
 )
+from sglang.srt.memory.runtime.features import (
+    restore_admission_timeout_ms,
+    restore_concurrency_limit,
+    restore_retry_max_ms,
+    restore_retry_ms,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class RestoreAdmissionQueue:
+    """FIFO permit gate that bounds concurrent restore admissions per rank.
+
+    Tickets preserve the order in which requests first hit capacity; a waiter
+    retries with its original ticket, so the oldest restore wins the next slot
+    that frees instead of stars in a client-side exponential-backoff roulette.
+    """
+
+    def __init__(self, limit):
+        if limit <= 0:
+            raise ValueError("restore admission concurrency must be positive")
+        self.limit = int(limit)
+        self._active = 0
+        self._next_ticket = 0
+        self._sequence = 0
+        self._waiters = []
+        self._probe_at = 0.0
+        self._probe_handle = None
+
+    def ticket(self):
+        value = self._next_ticket
+        self._next_ticket += 1
+        return value
+
+    async def acquire(self, ticket=None):
+        if ticket is None:
+            ticket = self.ticket()
+        if self._active < self.limit and not self._waiters:
+            self._active += 1
+            return ticket
+        future = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._waiters, (ticket, self._sequence, future))
+        self._sequence += 1
+        self._dispatch()
+        try:
+            await future
+        except BaseException:
+            # Cancellation after the permit was granted must return it.
+            if future.done() and not future.cancelled() and future.exception() is None:
+                self.release()
+            raise
+        return ticket
+
+    def defer(self, seconds):
+        """Pace probes globally so waiters cannot storm the worker."""
+        if seconds <= 0:
+            return
+        self._probe_at = max(self._probe_at, monotonic() + seconds)
+
+    def release(self):
+        if self._active <= 0:
+            return
+        self._active -= 1
+        self._dispatch()
+
+    def _wake_dispatch(self):
+        self._probe_handle = None
+        self._dispatch()
+
+    def _dispatch(self):
+        if self._active >= self.limit or not self._waiters:
+            return
+        remaining = self._probe_at - monotonic()
+        if remaining > 0:
+            if self._probe_handle is None:
+                loop = asyncio.get_running_loop()
+                self._probe_handle = loop.call_later(remaining, self._wake_dispatch)
+            return
+        while self._active < self.limit and self._waiters:
+            ticket, _, future = heapq.heappop(self._waiters)
+            if future.done():
+                continue
+            self._active += 1
+            future.set_result(ticket)
+
+
+def _transient_capacity_error(error):
+    """Capacity refusals worth retrying in-process instead of returning 429."""
+    message = str(error)
+    permanent = (
+        "Automatic MemT eviction is disabled",
+        "MemT Host state pool is disabled",
+        "Session capacity exhausted",
+        "Publish or abort",
+    )
+    return not any(token in message for token in permanent)
 
 
 @dataclass
@@ -54,8 +149,10 @@ class Session:
     # rows are gone, so the next turn can reuse none of it.
     resident_prefix_len: int = 0
     pending_input: list = field(default_factory=list)
-    # Start of the request the client is waiting for, in monotonic nanoseconds.
+    # Forward latency and user admission order use distinct start timestamps:
+    # automatic recovery happens between them.
     started_ns: int = 0
+    arrival_ns: int = 0
     active_query: str | None = None
     active_internal: str | None = None
     last_query: str | None = None
@@ -89,18 +186,41 @@ class SessionService:
         self.max_prefill_tokens = identity["max_prefill_tokens"]
         self.chunk_tokens = identity["chunk_tokens"]
         self.sessions = {}
+        self._restore_gates = {}
         self.clock = clock
         self.native_stream_incremental = native_stream_incremental or (lambda: False)
         self.epoch = uuid4().hex
         self.snapshot_identity = identity.get("snapshot_identity")
         self.memory_encoding = identity.get("memory_encoding")
+        # L1's declared tri-pool shape, reported back so a client can see the
+        # capacity the deployment was started with.
+        self.pools = identity.get("pools") or config.pools()
+        self._effective_pools = None
 
         from sglang.srt.memory.runtime.optimizer import PlacementOptimizer
 
         self.optimizer = PlacementOptimizer(self)
         self.optimizer.start()
 
-    def capabilities(self):
+    async def _effective_capacity(self):
+        """Worker-allocated pools, fetched once and cached."""
+        if self._effective_pools is not None:
+            return dict(self._effective_pools)
+        try:
+            from sglang.srt.memory.control import call_rank
+
+            effective = await call_rank(self.channel().manager, 0, "capacity")
+        except Exception as error:  # noqa: BLE001 - capability probe stays readable
+            logger.debug("MemT effective capacity unavailable: %s", error)
+            return None
+        if isinstance(effective, dict):
+            self._effective_pools = effective
+            return dict(effective)
+        return None
+
+    async def capabilities(self):
+        declared = dict(self.pools)
+        effective = await self._effective_capacity()
         return {
             "protocol": HTTP_PROTOCOL,
             "epoch": self.epoch,
@@ -111,6 +231,11 @@ class SessionService:
             "memory_encoding": self.memory_encoding,
             "host_residency": self.host_residency,
             "auto_eviction": self.auto_eviction,
+            "pools": declared,
+            "capacity": {
+                "declared": declared,
+                "effective": effective,
+            },
             # A client can tell whether the tenant it names is trusted or must
             # be proven by an API key before it caches anything locally.
             "tenant_auth": self.tenancy.mode,
@@ -527,6 +652,37 @@ class SessionService:
             stats["errors"] = errors
         return stats
 
+    async def vdq_stats(self):
+        """Read the VDQ decision layer from the rank that owns the ledger."""
+        from sglang.srt.memory.control import call_rank
+
+        manager = self.channel().manager
+        return await call_rank(manager, 0, "vdq")
+
+    async def flush_retired(self):
+        """Forget every closed lifecycle's counters on each rank.
+
+        A closed session stops being a session, but its last counters are kept
+        so a post-close snapshot can still be attributed. Nothing clears that
+        account implicitly, so an experiment calls this before its own round
+        and gets a ``/memt/stats`` that describes that round alone.
+        """
+        from sglang.srt.memory.control import call_rank
+
+        manager = self.channel().manager
+        flushed = 0
+        errors = {}
+        for rank in range(self.dp_size):
+            try:
+                result = await call_rank(manager, rank, "flush_retired")
+                flushed += int((result or {}).get("flushed") or 0)
+            except Exception as error:  # noqa: BLE001 - one rank must not hide the rest
+                errors[rank] = str(error)
+        response = {"flushed": flushed}
+        if errors:
+            response["errors"] = errors
+        return response
+
     async def prefetch(self, session):
         """Restore one idle session to the GPU under a lease of its own.
 
@@ -597,7 +753,9 @@ class SessionService:
         state.memory_read = enabled
         return result
 
-    async def _migrate(self, state, session, action, migration_id, expected=None):
+    async def _migrate(
+        self, state, session, action, migration_id, expected=None, *, request_id=None
+    ):
         self._string_arguments(migration_id=migration_id)
         if expected is not None and (type(expected) is not int or expected < 0):
             raise ValueError("expected_version must be a nonnegative integer")
@@ -609,13 +767,13 @@ class SessionService:
             # The transfer's bytes and duration are accounted where it finished,
             # on the scheduler that ran it; repeating the cost here would count
             # every migration twice.
-            result = await self._call(
-                state,
-                action,
-                session,
-                migration_id=migration_id,
-                expected_version=expected,
-            )
+            payload = {
+                "migration_id": migration_id,
+                "expected_version": expected,
+            }
+            if request_id is not None:
+                payload["request_id"] = request_id
+            result = await self._call(state, action, session, **payload)
         except (SessionError, ValueError):
             state.migration = None
             raise
@@ -628,15 +786,67 @@ class SessionService:
             )
         return result
 
+    def _restore_gate(self, rank):
+        limit = restore_concurrency_limit()
+        if limit <= 0:
+            return None
+        gate = self._restore_gates.get(rank)
+        if gate is None or gate.limit != limit:
+            gate = RestoreAdmissionQueue(limit)
+            self._restore_gates[rank] = gate
+        return gate
+
+    async def _queue_capacity_retry(self, state, attempt, initial_error):
+        gate = self._restore_gate(state.rank)
+        if gate is None:
+            raise initial_error
+        deadline = monotonic() + restore_admission_timeout_ms() / 1000.0
+        delay = restore_retry_ms() / 1000.0
+        max_delay = restore_retry_max_ms() / 1000.0
+        ticket = gate.ticket()
+        last_error = initial_error
+        while True:
+            if monotonic() >= deadline:
+                raise last_error
+            await gate.acquire(ticket)
+            try:
+                if monotonic() >= deadline:
+                    raise last_error
+                return await attempt()
+            except CapacityError as error:
+                if not _transient_capacity_error(error):
+                    raise
+                last_error = error
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise last_error
+                gate.defer(min(delay, remaining))
+            finally:
+                gate.release()
+            delay = min(delay * 2, max_delay)
+
     async def _allocate_request(
         self, state, action, session, *, can_restore, **payload
     ):
         if self.auto_eviction and can_restore:
             admission_id = uuid4().hex
             try:
-                return await self._call(
-                    state, action, session, admission_id=admission_id, **payload
-                )
+                try:
+                    return await self._call(
+                        state, action, session, admission_id=admission_id, **payload
+                    )
+                except CapacityError as error:
+                    if self._restore_gate(state.rank) is None:
+                        raise
+                    if not _transient_capacity_error(error):
+                        raise
+                    return await self._queue_capacity_retry(
+                        state,
+                        lambda: self._call(
+                            state, action, session, admission_id=uuid4().hex, **payload
+                        ),
+                        error,
+                    )
             except (SessionError, ValueError):
                 raise
             except BaseException:
@@ -649,15 +859,46 @@ class SessionService:
         except RestoreRequired:
             if not can_restore:
                 raise
-            await self._migrate(state, session, "ensure_gpu", uuid4().hex)
+            try:
+                await self._migrate(
+                    state,
+                    session,
+                    "ensure_gpu",
+                    uuid4().hex,
+                    request_id=payload.get("request_id"),
+                )
+            except CapacityError as error:
+                if self._restore_gate(state.rank) is None:
+                    raise
+                if not _transient_capacity_error(error):
+                    raise
+                await self._queue_capacity_retry(
+                    state,
+                    lambda: self._migrate(
+                        state,
+                        session,
+                        "ensure_gpu",
+                        uuid4().hex,
+                        request_id=payload.get("request_id"),
+                    ),
+                    error,
+                )
             return await self._call(state, action, session, **payload)
 
-    async def _ensure_gpu(self, session, state):
+    async def _ensure_gpu(self, session, state, request_id=None):
         try:
-            await self._migrate(state, session, "ensure_gpu", uuid4().hex)
+            await self._migrate(
+                state, session, "ensure_gpu", uuid4().hex, request_id=request_id
+            )
         finally:
             state.restore_task = None
             state.busy = False
+
+    def buffered_commit(self, request) -> bool:
+        """A commit segment the transaction buffers instead of forwarding."""
+        from sglang.srt.memory.runtime.features import commit_merge
+
+        return request.operation == "commit" and commit_merge()
 
     async def prepare(self, payload, tenant=None):
         self._check_epoch(payload.get("memt_epoch"))
@@ -673,6 +914,20 @@ class SessionService:
             and self._state(request.session).gpu_ready is False
         )
         state = self._owned(request.session, token, join_restore=automatic_restore)
+        plan = payload.get("memt_plan")
+        if plan is not None:
+            from sglang.srt.memory.planning import validate_plan
+            validate_plan(plan)
+        # Admission order is the timestamp the interference replay sorts on, so
+        # it is taken before automatic recovery: recovery is the cost the replay
+        # explains, not part of the request's own wait.
+        state.arrival_ns = monotonic_ns()
+        # The request identity exists before recovery starts so the restore it
+        # triggers is attributed to the request that paid for it.
+        # Never let reused public RIDs authorize an old, still-retiring request.
+        internal = MemoryRequest(
+            request.session, request.operation, uuid4().hex, length=request.length
+        )
         if payload.get("session_params") and not state.retain_kv:
             raise SessionError("Session was not created with retain_kv")
         ids = payload["input_ids"]
@@ -686,7 +941,7 @@ class SessionService:
             if state.restore_task is None:
                 state.busy = True
                 state.restore_task = asyncio.create_task(
-                    self._ensure_gpu(request.session, state)
+                    self._ensure_gpu(request.session, state, internal.rid)
                 )
                 state.restore_task.add_done_callback(
                     lambda task: None if task.cancelled() else task.exception()
@@ -700,11 +955,6 @@ class SessionService:
             # The prompt is the denominator of a token-weighted hit rate: reuse
             # is the slice served from retained state, not "one cache hit".
             state.pending_input = list(ids)
-        # Never let reused public RIDs authorize an old, still-retiring request.
-        internal = MemoryRequest(
-            request.session, request.operation, uuid4().hex, length=request.length
-        )
-        if request.operation == "query":
             state.active_query = request.rid
             state.active_internal = internal.rid
             state.cancelled_query = None
@@ -712,14 +962,23 @@ class SessionService:
         # that also ranks sessions for eviction; a prepared request that never
         # ran therefore never looks like a read or a write.
         try:
+            arguments = dict(
+                request_id=internal.rid,
+                transaction=payload.get("memt_transaction"),
+                receipt=request.nonce,
+            )
+            if plan is not None:
+                arguments["vdq_plan"] = plan
+            if self.buffered_commit(request):
+                # The segment's tokens enter the transaction's buffer; their one
+                # forward is the publish's, so no native request carries them.
+                arguments["input_ids"] = list(ids)
             await self._allocate_request(
                 state,
                 "prepare",
                 request.session,
                 can_restore=self.host_residency and request.operation == "query",
-                request_id=internal.rid,
-                transaction=payload.get("memt_transaction"),
-                receipt=request.nonce,
+                **arguments,
             )
             state.gpu_ready = True
         except BaseException:
@@ -730,6 +989,7 @@ class SessionService:
         forwarded.pop("memt_lease", None)
         forwarded.pop("memt_transaction", None)
         forwarded.pop("memt_epoch", None)
+        forwarded.pop("memt_plan", None)
         forwarded.update(rid=internal.rid, routed_dp_rank=state.rank)
         if request.operation == "query" and state.retain_kv:
             state.pending_input = list(ids)
@@ -786,6 +1046,7 @@ class SessionService:
                 prompt_tokens=prompt_tokens,
                 reused_tokens=reused_tokens,
                 latency_ms=latency_ms,
+                arrival_ns=state.arrival_ns,
             )
             if (
                 success

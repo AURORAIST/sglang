@@ -79,7 +79,7 @@ def audit_state(scheduler: Any, *, sampling: bool = False) -> dict:
     }
 
     if not sampling:
-        from sglang.srt.memory.runtime.stats import registry
+        from sglang.srt.memory.ledger.stats import registry
 
         # Cumulative bytes and failures of this rank's account.
         state["accounting"] = registry.summary()
@@ -126,6 +126,15 @@ def audit_state(scheduler: Any, *, sampling: bool = False) -> dict:
             state["memt_resources"] = {
                 "error": "resource_snapshot not supported by runtime"
             }
+
+        vdq = getattr(scheduler, "vdq", None)
+        if vdq is not None and not sampling:
+            state["memt_vdq"] = vdq.snapshot()
+        guard = getattr(scheduler, "fair_guard", None)
+        if guard is not None and not sampling:
+            # The guard's counters are the only place a TTFT/gap violation turns
+            # into a scheduling action, so they belong in the stats view too.
+            state["memt_fair_guard"] = guard.snapshot()
 
         worker = getattr(getattr(memory, "runtime", None), "worker_sessions", None)
         if worker is not None and not sampling:
@@ -354,6 +363,8 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
     rid = recv_req.rid or ""
     rank = scheduler.ps.dp_rank or 0
     result: dict = {"rank": rank, "ok": True, "result": None}
+    # Set when the action started work whose reply has to be sent later.
+    deferred = False
     prefix = AUDIT_PREFIX if is_audit_rid(rid) else control_prefix()
     try:
         envelope = json.loads(rid[len(prefix) :])
@@ -363,7 +374,14 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
         result.update(ok=False, error=str(error), error_type="ValueError")
         return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
-    if envelope["rank"] == rank:
+    # set_config mutates per-process runtime state (features._runtime_config,
+    # scheduler.chunked_prefill_size); under TP every rank has its own copy
+    # and admission runs on every rank, so it must execute on all of them,
+    # not only the addressed DP rank.
+    action_name = envelope.get("action", "")
+    broadcast_to_tp = action_name == "set_config"
+
+    if envelope["rank"] == rank or broadcast_to_tp:
         audit_slots = is_audit_rid(rid) and envelope.get("action") == "audit"
         if is_audit_rid(rid):
             try:
@@ -373,7 +391,7 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                     ok=False, error=str(error), error_type=type(error).__name__
                 )
         else:
-            _run_control(scheduler, envelope, result)
+            deferred = _run_control(scheduler, envelope, result, recv_req)
         values = [result]
         if (
             scheduler.ps.attn_tp_size > 1
@@ -475,7 +493,7 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
             # Each TP rank keeps its own account. Merging inside the process
             # makes every reply identical, so the answer cannot depend on which
             # rank's reply the tokenizer happens to receive.
-            from sglang.srt.memory.runtime.stats import merge_stats
+            from sglang.srt.memory.ledger.stats import merge_stats
 
             result = {
                 **result,
@@ -483,6 +501,13 @@ def dispatch_control(scheduler: Any, recv_req: Any) -> Any:
                     [value["result"] for value in values if value["ok"]]
                 ),
             }
+    if deferred:
+        # The reply is owed by the forward this message started. It is not an
+        # answer, so it is marked and the tokenizer keeps waiting for the real
+        # one instead of reading this as a failure.
+        return GetInternalStateReqOutput(
+            rid=rid, internal_state={"rank": rank, "ok": False, "deferred": True}
+        )
     return GetInternalStateReqOutput(rid=rid, internal_state=result)
 
 
@@ -491,10 +516,33 @@ def _run_audit(scheduler: Any, envelope: dict) -> Any:
     if action == "audit":
         return audit_state(scheduler)
     if action == "stats":
-        from sglang.srt.memory.runtime.stats import registry
+        from sglang.srt.memory.ledger.stats import registry
 
         tp_size = getattr(getattr(scheduler, "ps", None), "attn_tp_size", 1)
         return registry.get_stats(tp_size=tp_size, scheduler=scheduler)
+    if action == "capacity":
+        memory = getattr(scheduler, "memory", None)
+        snapshot = getattr(memory, "capacity_snapshot", None)
+        return snapshot() if callable(snapshot) else {}
+    if action == "vdq":
+        # One scheduler owns the ledger; no cross-rank merge is meaningful here.
+        vdq = getattr(scheduler, "vdq", None)
+        guard = getattr(scheduler, "fair_guard", None)
+        if vdq is None and guard is None:
+            return {"enabled": False}
+        report = {} if vdq is None else dict(vdq.snapshot())
+        report["enabled"] = True
+        if guard is not None:
+            # Fairness the operator can join against the two objectives: lanes,
+            # yields, bounded deferrals and the deadline violations behind them.
+            report["fair_guard"] = guard.snapshot()
+        return report
+    if action == "flush_retired":
+        # Same account the ``stats`` action above reads, so the experiment's
+        # reset and its view cannot disagree.
+        from sglang.srt.memory.ledger.stats import registry
+
+        return {"flushed": registry.flush_retired()}
     if action in ("publish_echo", "publish_confirm"):
         return _run_audit_control(scheduler, envelope)
     raise ValueError(f"Unknown memory audit action {action!r}")
@@ -593,11 +641,25 @@ def _fence_session_requests(scheduler: Any, session: str) -> list:
     return rids
 
 
-def _run_control(scheduler: Any, envelope: dict, result: dict) -> None:
+def _run_control(
+    scheduler: Any, envelope: dict, result: dict, recv_req: Any = None
+) -> bool:
+    """Run one control action; True when its reply is owed by a later forward."""
+    memory = getattr(scheduler, "memory", None)
+    publish = (
+        recv_req is not None
+        and envelope.get("action") == "publish"
+        and memory is not None
+    )
     try:
+        if publish and memory.defer_publish(envelope, recv_req):
+            # The transaction's payload runs as one forward now, so this publish
+            # cannot answer until that forward and the promotion after it end.
+            return True
         result["result"] = execute_control(scheduler, envelope)
     except (ValueError, RuntimeError, OSError) as error:
         result.update(ok=False, error=str(error), error_type=type(error).__name__)
+    return False
 
 
 def execute_control(scheduler: Any, envelope: dict) -> Any:
@@ -617,6 +679,9 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
     memory = getattr(scheduler, "memory", None)
     stream = getattr(scheduler, "forward_stream", None)
     action = envelope.get("action")
+    # Publish is the second half of a commit; time the control round trip so
+    # the VDQ layer can price a commit end to end, not just its prefill.
+    publish_started = time.monotonic() if action == "publish" else None
     voted = action in MIGRATION_ACTIONS or coordinated_admission(envelope)
     ok = False
     result: Any = None
@@ -642,6 +707,13 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
     finally:
         if memory is not None:
             memory.after_control(envelope, ok)
+    if ok and action == "create" and memory is not None:
+        # A control-plane create without native KV never passes through the
+        # SessionController open hook. Register version ownership directly;
+        # native KV retention remains the open hook's responsibility.
+        session = envelope["session"]
+        if not memory.handles(session):
+            memory._adopt(session)
     if ok and action == "publish":
         try:
             with context:
@@ -655,6 +727,13 @@ def execute_control(scheduler: Any, envelope: dict) -> Any:
         version = memory.published.get(envelope["session"])
         if version is not None and isinstance(result, dict):
             result = {**result, "published_version": version}
+    vdq = getattr(scheduler, "vdq", None)
+    if ok and publish_started is not None and vdq is not None:
+        duration = time.monotonic() - publish_started
+        vdq.observe_publish(duration)
+        if (getattr(vdq, "planner", None) is not None
+                and getattr(getattr(scheduler,"ps",None),"attn_tp_rank",0)==0):
+            vdq.planner.published_seconds[vdq._tenant_of(envelope["session"])] += duration
     return result
 
 
@@ -675,11 +754,21 @@ def install_tokenizer_control(manager: Any) -> Any:
     def dispatch(message: Any) -> Any:
         rid = getattr(message, "rid", None)
         if isinstance(message, GetInternalStateReqOutput) and is_audit_rid(rid):
-            future = manager.memt_audit_pending.pop(rid, None)
+            future = manager.memt_audit_pending.get(rid)
             if future is not None and not future.done():
-                future.set_result(message.internal_state)
+                # Every DP rank answers a broadcast control request, but only the
+                # addressed rank executes it. An early empty reply from another
+                # rank must not complete the future as version/result zero.
+                expected_rank = json.loads(rid[len(AUDIT_PREFIX) :])["rank"]
+                state = message.internal_state or {}
+                if state.get("rank") == expected_rank:
+                    manager.memt_audit_pending.pop(rid, None)
+                    future.set_result(state)
             return None
         if isinstance(message, GetInternalStateReqOutput) and is_control_rid(rid):
+            if (message.internal_state or {}).get("deferred"):
+                # The action is still running; the reply follows once it ends.
+                return None
             if _is_publish_reply(rid, message):
                 # Delivered by the barrier once every rank confirmed, never here.
                 _barrier_publish(manager, rid, message, channel)
@@ -813,6 +902,9 @@ def memory_identity(model_config: Any, server_args: Any) -> dict:
     runtime = hf_value(hf_config, "memt_runtime")
     if not isinstance(runtime, dict):
         raise ValueError("HF config requires a top-level memt_runtime object")
+    from sglang.srt.memory.runtime.config import RuntimeConfig
+
+    pools = RuntimeConfig.from_hf_config(hf_config).pools()
 
     def section_value(key: str) -> Any:
         if isinstance(section, Mapping):
@@ -830,6 +922,7 @@ def memory_identity(model_config: Any, server_args: Any) -> dict:
         "chunk_tokens": int(chunk_tokens),
         "max_prefill_tokens": int(max_prefill),
         "memt_runtime": dict(runtime),
+        "pools": pools,
         "snapshot_identity": os.environ.get("MEMT_HF_SNAPSHOT_IDENTITY"),
         "memory_encoding": os.environ.get("MEMT_MEMORY_ENCODING"),
     }

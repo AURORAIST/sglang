@@ -5,13 +5,48 @@ from dataclasses import replace
 from importlib import import_module
 
 
+# Runtime-overridable experiment switches.  These start from the environment at
+# process boot and can be changed via POST /memt/config without restarting the
+# server, so a single service can run several arms back-to-back.  Only switches
+# whose value is read on the request hot path (admission / slicing) belong
+# here; anything consumed once at startup (GC freeze, CUDA graph capture)
+# stays env-only and must still restart.
+_runtime_config: dict[str, int] = {}
+
+
+def runtime_config() -> dict[str, int]:
+    """Live experiment knobs, mutable via POST /memt/config."""
+    return _runtime_config
+
+
+def set_runtime(key: str, value: int) -> None:
+    _runtime_config[key] = int(value)
+
+
+def get_runtime(key: str, default: int) -> int:
+    return _runtime_config.get(key, default)
+
+
 def enabled(name, *, environment=None):
     environment = os.environ if environment is None else environment
+    # Runtime override wins for switches we registered as hot-pluggable.
+    runtime_value = _runtime_config.get("enabled:" + name)
+    if runtime_value is not None:
+        return bool(runtime_value)
     value = environment.get(
         "MEMT_EXPERIMENT_" + name, "1" if name == "METADATA_CACHE" else "0"
     )
     if value not in ("0", "1"):
         raise ValueError(f"MEMT_EXPERIMENT_{name} must be 0 or 1")
+    return value == "1"
+
+
+def freeze_gc_after_warmup(*, environment=None):
+    """Freeze warmup-time garbage so scheduler GC cannot stall decoding later."""
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_FREEZE_GC", "1")
+    if value not in ("0", "1"):
+        raise ValueError("MEMT_FREEZE_GC must be 0 or 1")
     return value == "1"
 
 
@@ -29,6 +64,122 @@ def commit_chunk_policy(*, environment=None):
 def candidate_slots_per_transaction():
     """The atomic writer uses one private transaction candidate."""
     return 1
+
+
+def commit_continuation(*, environment=None):
+    """A commit segment continues the native state the previous one ended with.
+
+    Every segment of a payload is a native request of its own, so without this the
+    native KV rows and the recurrent (mamba) state of a segment are released when
+    it finishes, and the next segment prefills from zero: the layer-0 state diverges
+    from an uninterrupted prefill. Retaining the finished segment's native state in
+    a commit slot lets the next segment extend it as an ordinary prefix.
+    """
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_COMMIT_CONTINUATION", "1")
+    if value not in ("0", "1"):
+        raise ValueError("MEMT_COMMIT_CONTINUATION must be 0 or 1")
+    return value == "1"
+
+
+def commit_merge(*, environment=None):
+    """A commit transaction writes its whole payload in one publish-time forward.
+
+    A segmented commit equals one uninterrupted prefill only if the segments are
+    stitched back together. Buffering the payload and running it once at publish
+    removes the stitching itself: 64+32 and a single 96 are the same forward, so
+    the equality no longer depends on state carried across segments.
+    """
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_COMMIT_MERGE", "1")
+    if value not in ("0", "1"):
+        raise ValueError("MEMT_COMMIT_MERGE must be 0 or 1")
+    return value == "1"
+
+
+def commit_read_pinned(*, environment=None):
+    """Commit reads come from the state the transaction started with.
+
+    A single-pass commit reads every token against the pre-commit state and
+    only advances the write state. When a commit is delivered in several
+    segments, reading each segment against the previous segment's write state
+    changes the reads themselves, so the same payload produces different
+    memory content and different logprobs. Pinning reads to the published slot
+    keeps every segment on the single-pass semantics; the published slot is
+    immutable until publish, so no extra state buffer is needed.
+    """
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_COMMIT_READ_PINNED", "1")
+    if value not in ("0", "1"):
+        raise ValueError("MEMT_COMMIT_READ_PINNED must be 0 or 1")
+    return value == "1"
+
+
+def restore_concurrency_limit(*, environment=None) -> int:
+    """Concurrent host->GPU restore attempts permitted per rank (0 disables).
+
+    The default keeps the historical path: a capacity refusal returns 429 to
+    the client immediately.  A positive value lets the service hold restore
+    admissions in a FIFO queue and poll with a short bounded delay instead of
+    letting clients back off for up to a second.
+    """
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_RESTORE_CONCURRENCY", "0").strip()
+    if not value.isdecimal():
+        raise ValueError("MEMT_RESTORE_CONCURRENCY must be a nonnegative integer")
+    return int(value)
+
+
+def restore_retry_ms(*, environment=None) -> int:
+    """Initial delay before an admission retry after a capacity refusal."""
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_RESTORE_RETRY_MS", "5").strip()
+    if not value.isdecimal():
+        raise ValueError("MEMT_RESTORE_RETRY_MS must be a nonnegative integer")
+    return int(value)
+
+
+def restore_retry_max_ms(*, environment=None) -> int:
+    """Upper bound of the adaptive admission retry delay."""
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_RESTORE_RETRY_MAX_MS", "25").strip()
+    if not value.isdecimal():
+        raise ValueError("MEMT_RESTORE_RETRY_MAX_MS must be a nonnegative integer")
+    return int(value)
+
+
+def restore_admission_timeout_ms(*, environment=None) -> int:
+    """How long the service queues a restore admission before returning 429."""
+    environment = os.environ if environment is None else environment
+    value = environment.get("MEMT_RESTORE_ADMISSION_TIMEOUT_MS", "15000").strip()
+    if not value.isdecimal():
+        raise ValueError(
+            "MEMT_RESTORE_ADMISSION_TIMEOUT_MS must be a nonnegative integer"
+        )
+    return int(value)
+
+
+def prefill_tile(*, environment=None) -> int:
+    """Tokens one prefill forward of a published commit payload may carry.
+
+    A write is still one native request, one receipt and one publish: the bound
+    is handed to the scheduler as that request's own prefill chunk limit, so the
+    payload is laid down in bounded slices and other requests' decodes fit
+    between them. ``0`` leaves the split to the server's own policy.
+    """
+    # Runtime override (POST /memt/config) wins so a single service can sweep
+    # tile sizes across arms without restarting.
+    runtime_value = _runtime_config.get("prefill_tile")
+    if runtime_value is not None:
+        return int(runtime_value)
+    environment = os.environ if environment is None else environment
+    # Slicing is bit-exact against the single forward: extend attention's
+    # prefix/triangle accumulation agrees (V_SCALE_ONE), and RMSNormGated's row
+    # block is pinned so a short final slice reduces the same way.
+    value = environment.get("MEMT_PREFILL_TILE", "64").strip()
+    if not value.isdecimal():
+        raise ValueError("MEMT_PREFILL_TILE must be a nonnegative integer")
+    return int(value)
 
 
 # Numerics tiers, the Flash capture-ownership gate and the stable-C4
@@ -286,6 +437,13 @@ def validate_query_chunks(args):
             f"Query chunk budget {chunk} must be a multiple of native page size "
             f"{page}; note that DP attention divides the configured budget by "
             "dp_size before this check"
+        )
+    tile = prefill_tile()
+    if tile and chunk < tile:
+        raise ValueError(
+            f"Query chunk budget {chunk} must be at least the commit prefill tile "
+            f"{tile}; a commit slice is bounded by the request's own tile, so a "
+            "smaller server budget would silently change write slicing"
         )
 
 

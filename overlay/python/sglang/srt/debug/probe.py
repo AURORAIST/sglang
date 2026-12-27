@@ -112,6 +112,62 @@ def emit_stage(
     event(location, msg, {**meta, "hashes": hashes}, hypothesis=hypothesis, run_id=run_id)
 
 
+def emit_rows(
+    location: str,
+    msg: str,
+    *,
+    meta: Mapping[str, Any],
+    tensors: Mapping[str, Any],
+    positions: Any,
+    hypothesis: str = "F",
+    run_id: Optional[str] = None,
+) -> None:
+    """Emit one hash per absolute token position for stage-by-stage A/B traces."""
+    if not _ENABLED:
+        return
+    import torch
+
+    try:
+        position_values = positions.detach().reshape(-1).to("cpu").tolist()
+        rows = {}
+        for name, value in tensors.items():
+            if value is None:
+                rows[name] = None
+                continue
+            tensor = value.detach()
+            if tensor.shape[0] == 1 and len(position_values) != 1:
+                tensor = tensor.squeeze(0)
+            tensor = (
+                tensor.reshape(len(position_values), -1)
+                .to("cpu", torch.float32)
+                .contiguous()
+                .numpy()
+            )
+            rows[name] = {
+                str(int(position)): hashlib.sha256(tensor[index].tobytes()).hexdigest()[:16]
+                for index, position in enumerate(position_values)
+            }
+        rank = (
+            torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        )
+        event(
+            location,
+            msg,
+            {
+                **meta,
+                "rank": rank,
+                "input_tokens": len(position_values),
+                "position_first": int(position_values[0]),
+                "position_last": int(position_values[-1]),
+                "rows": rows,
+            },
+            hypothesis=hypothesis,
+            run_id=run_id,
+        )
+    except Exception:
+        pass
+
+
 def emit_session_state(
     location: str,
     *,
@@ -199,6 +255,43 @@ def emit_memory_state(
                 hypothesis="C",
                 run_id=run_id,
             )
+    except Exception:
+        pass
+
+
+def emit_commit_tensors(
+    *,
+    layer: int,
+    rids: Any,
+    hidden: Any,
+    lengths: Any,
+    read_states: Any,
+    write_states: Any,
+    final: Any,
+    location: str = "executor.py:_run_prepared",
+    run_id: Optional[str] = None,
+) -> None:
+    """Emit the states a commit segment read, wrote in and wrote out."""
+    if not _ENABLED:
+        return
+    try:
+        event(
+            location,
+            "[DEBUG] commit tensors",
+            {
+                "layer": layer,
+                "rids": list(rids),
+                "lengths": [int(value) for value in lengths],
+                "rows": int(hidden.shape[0]),
+                "hidden_sha256": _hash(hidden, last_row=False),
+                "hidden_tail_sha256": _hash(hidden, last_row=True),
+                "read_sha256": _hash(read_states, last_row=False),
+                "write_in_sha256": _hash(write_states, last_row=False),
+                "final_sha256": _hash(final, last_row=False),
+            },
+            hypothesis="G",
+            run_id=run_id,
+        )
     except Exception:
         pass
 

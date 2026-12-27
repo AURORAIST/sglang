@@ -86,10 +86,16 @@ def _apply_launcher_defaults(server_args, argv) -> None:
                     config.backend = Backend.DISABLED
 
     if getattr(server_args, "chunked_prefill_size", -1) != -1:
-        logger.warning(
-            "Matrix memory commits are one complete prefill; chunked prefill is disabled"
-        )
-        server_args.chunked_prefill_size = -1
+        if enabled("QUERY_CHUNKS"):
+            logger.info(
+                "Query chunked prefill enabled with budget %s",
+                server_args.chunked_prefill_size,
+            )
+        else:
+            logger.warning(
+                "Matrix memory commits are one complete prefill; chunked prefill is disabled"
+            )
+            server_args.chunked_prefill_size = -1
     if graph is not None:
         sync_graph_config(server_args)
 

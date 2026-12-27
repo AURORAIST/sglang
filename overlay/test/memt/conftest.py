@@ -44,8 +44,12 @@ RUNTIME_OVERRIDE = os.environ.get(
         {
             "memt_runtime": {
                 "max_sessions_per_rank": 4,
-                "max_inflight_commits_per_rank": 4,
+                "max_inflight_commits_per_rank": 2,
                 "min_kv_tokens": 1,
+                "resident_slots": 21,
+                "candidate_slots": 2,
+                "host_slots": 21,
+                "kv_units": 3477,
             }
         }
     ),

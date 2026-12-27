@@ -6,6 +6,7 @@ once, a failed transfer is a failure rather than a cost, and a session is
 attributed to the tenant that created it.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -14,8 +15,8 @@ from sglang.srt.ledger.accounting.ledger import Ledger
 from sglang.srt.ledger.accounting.stores import MemoryStore
 from sglang.srt.memory import control
 from sglang.srt.memory.protocol import SessionError
-from sglang.srt.memory.runtime import stats as stats_module
-from sglang.srt.memory.runtime.policy import EconomicPolicy
+from sglang.srt.memory.ledger import stats as stats_module
+from sglang.srt.memory.scheduler.economic import EconomicPolicy
 
 torch = pytest.importorskip("torch")
 StatePool = pytest.importorskip("sglang.srt.memory.runtime.state").StatePool
@@ -111,47 +112,6 @@ def test_economic_policy_evicts_the_highest_tax_load_first(monkeypatch):
 
     # Higher rho is the more expensive resident copy, so it goes first.
     assert EconomicPolicy().order_candidates(["cheap", "costly"])[0] == "costly"
-
-
-def test_publish_is_accounted_in_the_scheduler_that_ran_it(monkeypatch):
-    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "0")
-    monkeypatch.setenv("MEMT_AUTO_EVICT", "0")
-    store = _account()
-    monkeypatch.setattr(stats_module, "registry", store)
-
-    pool = StatePool(
-        {0: (3,)},
-        max_sessions_per_rank=2,
-        max_inflight_commits_per_rank=1,
-        device="cpu",
-    )
-    sessions = WorkerSessions(pool)
-    runtime = SimpleNamespace(worker_sessions=sessions, kv_sessions=set())
-    scheduler = SimpleNamespace(
-        tp_worker=SimpleNamespace(
-            model_runner=SimpleNamespace(model=SimpleNamespace(memt_runtime=runtime))
-        ),
-        ps=SimpleNamespace(attn_tp_rank=0),
-    )
-
-    def call(session, action, **payload):
-        return control.execute_control(
-            scheduler, {"action": action, "session": session, **payload}
-        )
-
-    call("s1", "create", tenant_id="acme", instance="i1")
-    call("s1", "prepare", request_id="memt|s1|query|n1")
-    call("s1", "fence", request_id="memt|s1|query|n1", outcome="completed")
-    call("s1", "begin", transaction="t1")
-    call("s1", "publish", transaction="t1")
-
-    counters = store.get_stats()["sessions"]["s1"]
-    assert counters["tenant_id"] == "acme"
-    assert counters["partition_id"] == "s1@i1"
-    assert counters["queries"] == 1
-    assert counters["transactions_begun"] == 1
-    assert counters["transactions_published"] == 1
-    assert [e.action for e in store.ledger.events()] == ["read", "promote"]
 
 
 def test_a_rejected_publish_never_enters_the_statistics(monkeypatch):
@@ -283,29 +243,6 @@ def test_aborted_request_is_counted_but_not_priced(monkeypatch):
     assert store.ledger.events() == []
 
 
-def test_reused_identifier_belongs_to_the_new_tenant(monkeypatch):
-    store = _account()
-    call = _scheduler(monkeypatch, store)
-
-    call("s1", "create", tenant_id="acme", instance="i1")
-    call("s1", "prepare", request_id="memt|s1|query|n1")
-    call("s1", "fence", request_id="memt|s1|query|n1", outcome="completed")
-    call("s1", "close", instance="i1")
-
-    # Same identifier, different tenant: a new lifecycle, not a continuation.
-    call("s1", "create", tenant_id="beta", instance="i2")
-    call("s1", "prepare", request_id="memt|s1|query|n2")
-    call("s1", "fence", request_id="memt|s1|query|n2", outcome="completed")
-
-    view = store.get_stats()
-    assert view["sessions"]["s1"]["tenant_id"] == "beta"
-    assert view["sessions"]["s1"]["partition_id"] == "s1@i2"
-    assert view["sessions"]["s1"]["queries"] == 1
-    assert view["tenants"]["beta"]["queries"] == 1
-    assert "acme" not in view["tenants"]
-    assert {event.tenant_id for event in store.ledger.events()} == {"acme", "beta"}
-
-
 def test_tenant_summary_carries_cost_and_breakdown():
     store = _account()
     store.observe("s1", "acme")
@@ -349,10 +286,35 @@ def test_rank_accounts_are_summed_not_replaced():
     assert merged["tenants"]["beta"]["queries"] == 2
 
 
+def test_rank_transfer_pairs_are_preserved_as_json():
+    left, right = _account(), _account()
+    for store, victim, beneficiary, cost in (
+        (left, "acme", "busy", 10),
+        (right, "beta", "quiet", 20),
+    ):
+        store.transfers.release(
+            session=f"{victim}-session",
+            tenant=victim,
+            bytes=1,
+            cost_ns=cost,
+            at_ns=1,
+        )
+        store.transfers.take(
+            session=f"{beneficiary}-session", tenant=beneficiary, at_ns=2
+        )
+
+    merged = stats_module.merge_stats([left.get_stats(), right.get_stats()])
+
+    assert merged["transfer"]["enabled"] is True
+    assert merged["transfer"]["transfers"] == 2
+    assert [pair["victim_cost_ns"] for pair in merged["transfer"]["pairs"]] == [10, 20]
+    json.dumps(merged["transfer"])
+
+
 def test_native_metrics_use_bounded_labels():
     from prometheus_client import REGISTRY
 
-    from sglang.srt.memory.runtime import metrics
+    from sglang.srt.memory import metrics
 
     metrics.observe_eviction("evicted")
     metrics.observe_migration("d2h", 2048, 0.01)

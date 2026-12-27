@@ -94,8 +94,14 @@ class MemoryRequestMiddleware:
             request, internal, state, forwarded = await self.service.prepare(
                 payload, tenant=tenant
             )
+            buffered = self.service.buffered_commit(request)
         except (ValueError, SessionError, TimeoutError, OSError) as error:
             return await self._exception(send, error)
+        if buffered:
+            # The segment was accepted into its transaction's buffer: there is no
+            # native request to forward, and the acknowledgement is the whole
+            # response a commit segment ever produces.
+            return await self._buffered_commit(send, request, internal, state)
 
         rewritten = json.dumps(forwarded).encode()
         messages[:] = [{"type": "http.request", "body": rewritten, "more_body": False}]
@@ -362,6 +368,29 @@ class MemoryRequestMiddleware:
                 internal_id,
                 exc_info=(type(error), error, error.__traceback__),
             )
+
+    async def _buffered_commit(self, send, request, internal, state):
+        """Answer a commit segment whose tokens the transaction buffered.
+
+        A commit produces no output tokens, so the only thing to report is that
+        the segment was accepted. The fence is what makes that true: it is the
+        same accounting a forwarded segment produces, without the forward.
+        """
+        result = {
+            "text": "",
+            "output_ids": [],
+            "meta_info": {
+                "id": request.rid,
+                "finish_reason": {"type": "stop"},
+                "prompt_tokens": request.length or 0,
+                "completion_tokens": 0,
+            },
+        }
+        try:
+            await self._finish(request, internal, state, success=True, result=result)
+        except (ValueError, SessionError, TimeoutError, OSError) as error:
+            return await self._exception(send, error)
+        await self._json(send, 200, result)
 
     @classmethod
     async def _exception(cls, send, error):

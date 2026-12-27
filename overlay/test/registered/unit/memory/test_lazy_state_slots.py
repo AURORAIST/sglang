@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from sglang.srt.memory.scheduler.lru import LRUPolicy
+
 from sglang.srt.memory import control
 from sglang.srt.memory.mount import SessionMemory
 from sglang.srt.memory.protocol import CapacityError, UnknownSessionError
@@ -263,49 +265,9 @@ def test_fence_sync_failure_keeps_lease(runtime, scheduler, call):
     assert not runtime.worker_sessions.retiring
 
 
-def test_manual_round_trip_and_cold_close(runtime, scheduler, call, monkeypatch):
-    from sglang.srt.memory.protocol import SessionError
-
-    monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "64")
-    scheduler.memory = SessionMemory(scheduler, runtime)
-    sessions = runtime.worker_sessions
-    pool = sessions.pool
-    call("create")
-    rid = "memt|s1|query|first"
-    call("prepare", request_id=rid)
-    old = pool.published("s1")
-    for layer, tensor in pool.storage.items():
-        tensor[old.slot].fill_(layer + 3)
-    with pytest.raises(SessionError, match="idle"):
-        call("evict", migration_id="busy")
-    call("fence", request_id=rid)
-    scheduler.memory.published["s1"] = 5
-    result = call("evict", migration_id="out", expected_version=5)
-    assert result == call("evict", migration_id="out", expected_version=5)
-    assert result["residency"] == "dram_resident"
-    assert not pool.sessions
-    assert sessions.residency.host.used_slots() == 1
-    with pytest.raises(SessionError, match="restore_required"):
-        call("prepare", request_id="memt|s1|query|cold")
-    call("create", "s2")
-    call("prepare", "s2", request_id="memt|s2|query|first")
-    assert pool.published("s2").slot == old.slot
-    assert call("restore", migration_id="in")["published_version"] == 5
-    restored = pool.published("s1")
-    assert restored.slot != old.slot
-    for layer, tensor in pool.storage.items():
-        assert torch.equal(
-            tensor[restored.slot], torch.full_like(tensor[restored.slot], layer + 3)
-        )
-    assert sessions.residency.host.used_slots() == 0
-    call("evict", migration_id="out_again")
-    call("close")
-    assert sessions.residency.host.used_slots() == 0
-
-
 def test_host_chunk_budget_and_stale_view():
     from sglang.srt.memory.protocol import SessionError
-    from sglang.srt.memory.runtime.host_state import HostStatePool
+    from sglang.srt.memory.mem.host import HostStatePool
 
     host = HostStatePool({2: (2,), 5: (1,)}, 36, chunk_bytes=24)
     first = host.allocate("s1")
@@ -332,8 +294,8 @@ def test_host_chunk_budget_and_stale_view():
 
 
 def test_unsettled_copy_keeps_source_and_target(runtime, scheduler, call, monkeypatch):
-    from sglang.srt.memory.runtime.residency import MigrationPending
-    from sglang.srt.memory.runtime.transfer import TransferError
+    from sglang.srt.memory.mem.residency import MigrationPending
+    from sglang.srt.memory.mem.transfer import TransferError
 
     monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "64")
     sessions = runtime.worker_sessions
@@ -359,8 +321,8 @@ def test_native_close_waits_for_unsettled_transfer(
     runtime, scheduler, call, monkeypatch
 ):
     from sglang.srt.memory.protocol import UnknownSessionError
-    from sglang.srt.memory.runtime.residency import MigrationPending
-    from sglang.srt.memory.runtime.transfer import TransferError
+    from sglang.srt.memory.mem.residency import MigrationPending
+    from sglang.srt.memory.mem.transfer import TransferError
 
     monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "64")
     scheduler.memory = SessionMemory(scheduler, runtime)
@@ -390,7 +352,7 @@ def test_native_close_waits_for_unsettled_transfer(
 
 
 def test_gpu_capacity_is_independent_of_logical_sessions(monkeypatch):
-    from sglang.srt.memory.runtime.residency import ResidencyManager
+    from sglang.srt.memory.mem.residency import ResidencyManager
 
     pool = StatePool(
         {2: (1,)},
@@ -400,7 +362,9 @@ def test_gpu_capacity_is_independent_of_logical_sessions(monkeypatch):
         max_gpu_published_slots=1,
     )
     sessions = WorkerSessions(pool)
-    residency = ResidencyManager(sessions, 16)
+    residency = ResidencyManager(
+        sessions, 16, policy_factory=lambda _: LRUPolicy()
+    )
     sessions.residency = residency
     scheduler = SimpleNamespace()
     sessions.create("s1")

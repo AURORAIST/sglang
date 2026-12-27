@@ -254,6 +254,7 @@ from sglang.srt.speculative.eagle_utils import get_draft_recurrent_hidden_state_
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     DynamicGradMode,
+    broadcast_pyobj,
     configure_gc_logger,
     configure_logger,
     freeze_gc,
@@ -994,6 +995,39 @@ class Scheduler(
             # A client-created memory session opens its KV from the control
             # plane, not from `open_session`; both paths must attach memory.
             self.session_controller.on_session_opened = self.memory.on_native_opened
+        # VDQ decision layer: tenant-fair admission, bounded decode width and
+        # online action-cost calibration. Off unless MEMT_VDQ=1, so the native
+        # scheduling path is unchanged for every other deployment.
+        from sglang.srt.memory.system import build_fair_guard, build_system
+
+        self.vdq = build_system(self)
+        if self.vdq is not None and self.vdq.pages is not None:
+            if self.enable_overlap or getattr(self, "enable_overlap_mlx", False):
+                raise ValueError("physical VDQ requires --disable-overlap-schedule")
+            if not self.server_args.disable_radix_cache:
+                raise ValueError("physical VDQ currently requires --disable-radix-cache")
+        # Tenant fairness guard: per-tenant lanes, the leading-quantity window
+        # and bounded deferrals on the same admission path. Independent of VDQ
+        # and off unless MEMT_FAIR_GUARD=1.
+        self.fair_guard = build_fair_guard(self)
+        if self.vdq is not None and self.fair_guard is not None:
+            self.vdq.attach(self.fair_guard)
+        if self.fair_guard is not None:
+            logger.info(
+                "MemT fair guard enabled: lanes=%d window=%.0fms deferrals=%d",
+                self.fair_guard.params.max_per_tenant,
+                self.fair_guard.params.window_ms,
+                self.fair_guard.params.max_deferrals,
+            )
+        if self.vdq is not None:
+            # The decode width is enforced by admission, not by rewriting the
+            # operator's max_running_requests.
+            logger.info(
+                "VDQ scheduling enabled: width=%d per_tenant=%d window=%.0fms",
+                self.vdq.params.decode_width,
+                self.vdq.params.max_per_tenant,
+                self.vdq.params.window_ms,
+            )
         self.forward_sleep_time = None
         self._engine_paused = False
 
@@ -2426,6 +2460,10 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
+            if self.vdq is not None:
+                self.vdq.on_queued(req)
+            if self.fair_guard is not None:
+                self.fair_guard.on_queued(req)
             req.time_stats.set_wait_queue_entry_time()
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
@@ -2719,10 +2757,77 @@ class Scheduler(
         return batch
 
     @scheduler_nvtx_method("scheduler.get_next_batch_to_run")
+    def _vdq_pages(self, reqs):
+        from sglang.srt.memory.planning import collect_pages
+        owners, size = collect_pages(self, (*reqs, self.chunked_req, *self.waiting_queue), self.vdq)
+        stamp = self.shared_step_duration(time.monotonic())
+        self.vdq.pages.update(owners, size, stamp, self.vdq)
+        if self.ps.attn_tp_size > 1:
+            self.vdq.set_clock(stamp)
+
+    def sync_policy_clock(self) -> None:
+        """One leader snapshot for both resource charging and all TP choices."""
+        if self.vdq is None and self.fair_guard is None:
+            return
+        from sglang.srt.memory.system import resource_sample, price_queue
+        multi = self.ps.attn_tp_size > 1
+        payload = None
+        if not multi or self.ps.attn_tp_rank == 0:
+            sample, quotes = None, {}
+            if self.vdq is not None:
+                sample = resource_sample(self)
+                if self.waiting_queue and self.vdq.params.cost_aware:
+                    try:
+                        quotes = price_queue(self)
+                    except Exception as exc:
+                        # Never strand peer ranks in a broadcast when a session
+                        # disappears between reading the queue and the tier view.
+                        self.vdq.quote_errors += 1
+                        if self.vdq.quote_errors == 1:
+                            logger.warning("VDQ quote unavailable, using legacy price: %s", exc)
+                        quotes = {}
+            control = self.vdq.planner.control_sample(self.waiting_queue) if self.vdq is not None else None
+            payload = (time.monotonic(), sample, quotes, control)
+        if multi:
+            payload = broadcast_pyobj(
+                [payload], self.attn_tp_group.rank, self.attn_tp_cpu_group,
+                src=self.attn_tp_group.ranks[0],
+            )[0]
+        stamp, sample, quotes, control = payload
+        if multi:
+            for policy in (self.vdq, self.fair_guard):
+                if policy is not None:
+                    policy.set_clock(stamp)
+        if self.vdq is not None:
+            self.vdq.quotes = quotes
+            self.vdq.settle_resources(stamp, *sample)
+            self.vdq.planner.settle_control(control, stamp)
+
+    def shared_step_duration(self, duration_s: float) -> float:
+        """The batch ran on every rank; charge the same measured time on each.
+
+        A locally measured duration makes each rank's ledger drift, which is
+        enough for the ranks to admit different requests in a later step.
+        """
+        if self.vdq is None and self.fair_guard is None:
+            return duration_s
+        if self.ps.attn_tp_size <= 1:
+            return duration_s
+        values = broadcast_pyobj(
+            [duration_s if self.ps.attn_tp_rank == 0 else None],
+            self.attn_tp_group.rank,
+            self.attn_tp_cpu_group,
+            src=self.attn_tp_group.ranks[0],
+        )
+        return values[0]
+
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
+        self.sync_policy_clock()
+        if self.vdq is not None:
+            self.vdq.planner.begin()
 
         if self.enable_fpm:
             self._fpm_batch_t0 = time.monotonic()
@@ -2858,6 +2963,10 @@ class Scheduler(
             if self.enable_fpm:
                 ret.fpm_start_time = self._fpm_batch_t0
 
+        if self.vdq is not None and self.vdq.pages is not None:
+            if ret is not None or self.vdq.pages.current:
+                self._vdq_pages((*(getattr(ret, "reqs", None) or ()),
+                                 *(getattr(running_batch, "reqs", None) or ())))
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
     def get_num_allocatable_reqs(self, running_bs):
@@ -2897,7 +3006,7 @@ class Scheduler(
             )
 
             if kv_pressure_reclaim_enabled():
-                from sglang.srt.memory.runtime.kv import (
+                from sglang.srt.memory.kv.session import (
                     reclaim_idle_for_pressure,
                 )
 
@@ -2991,6 +3100,16 @@ class Scheduler(
         # Get priority queue
         self.policy.calc_priority(self.waiting_queue, running_batch)
 
+        if self.vdq is not None:
+            quotes = self.vdq.quotes
+            self.vdq.last_quote_counts = dict(
+                priced=len(quotes), blocked=sum(q["blocked"] for q in quotes.values()),
+                writes=sum(q["write"] for q in quotes.values()))
+            # Selection happens after initial chunk, width and tenant occupancy
+            # are known. No independent cost sort or fairness veto follows it.
+        elif self.fair_guard is not None:
+            self.fair_guard.order(self.waiting_queue)
+
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
@@ -3044,9 +3163,21 @@ class Scheduler(
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
-        # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        candidates = self.waiting_queue
+        if self.vdq is not None:
+            candidates = self.vdq.planner.candidates(
+                self.waiting_queue, running_batch.reqs, adder,
+                allow_decode=self.chunked_req is None and not running_batch.is_prefill_only,
+            )
+        for req in candidates:
             if self.enable_lora and not self._can_schedule_lora_req(req, running_loras):
+                continue
+            if self.vdq is None and self.fair_guard is not None and not self.fair_guard.admit(
+                req,
+                (*running_batch.reqs, *adder.can_run_list),
+                self.waiting_queue,
+            ):
+                # Same rule: over its lanes or leading its window, so it waits.
                 continue
 
             running_bs = len(running_batch.reqs)
@@ -3076,6 +3207,9 @@ class Scheduler(
                     req.storage_hit_length = loaded_tokens
 
             req.init_next_round_input(self.tree_cache)
+            if self.vdq is not None and self.vdq.planner.audit_capacity:
+                from sglang.srt.memory.resource.admission import observe
+                observe(self, adder, req)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -3396,6 +3530,10 @@ class Scheduler(
         if audit.ENABLED and batch.forward_mode.is_extend():
             # Observation point for the prefill this batch really executes.
             audit.on_forward(self, batch)
+        if self.vdq is not None:
+            self.vdq.planner.dispatch(
+                getattr(batch, "reqs", ()) or (), decode=batch.forward_mode.is_decode()
+            )
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
 
@@ -3694,10 +3832,39 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+        if (self.vdq is not None or self.fair_guard is not None) and getattr(
+            batch, "reqs", ()
+        ):
+            # Classify the finished batch before the memory fence releases its
+            # record: the operation (query/commit) is only readable until then.
+            started = getattr(batch, "memt_compute_start_ns", None)
+            duration_s = (
+                (time.monotonic_ns() - started) / 1_000_000_000
+                if started is not None
+                else 0.0
+            )
+            if self.ps.attn_tp_size > 1:
+                duration_s, stamp = broadcast_pyobj(
+                    [(duration_s, time.monotonic()) if self.ps.attn_tp_rank == 0 else None],
+                    self.attn_tp_group.rank, self.attn_tp_cpu_group,
+                    src=self.attn_tp_group.ranks[0],
+                )[0]
+                for policy in (self.vdq, self.fair_guard):
+                    if policy is not None:
+                        policy.set_clock(stamp)
+            if self.vdq is not None:
+                if self.fair_guard is not None:
+                    self.fair_guard.observe_outputs(batch, self.vdq)
+                self.vdq.on_batch(batch, duration_s)
+            elif self.fair_guard is not None:
+                self.fair_guard.on_batch(batch, duration_s)
         if self.memory is not None:
             # Terminal native requests must stop owning a prepared memory
             # record, otherwise a later publish sees an active request.
             self.memory.on_step_finished(getattr(batch, "reqs", ()))
+        if self.vdq is not None and self.vdq.pages is not None:
+            self._vdq_pages([r for r in (*batch.reqs, *self.running_batch.reqs)
+                             if not r.finished()])
 
     def maybe_send_health_check_signal(self):
         if self.return_health_check_ipcs:
@@ -4200,6 +4367,10 @@ class Scheduler(
                 # A queued request never reaches a result processor, so its
                 # prepared memory record has to be fenced here.
                 self.memory.on_abort(req.rid)
+            if self.vdq is not None:
+                self.vdq.on_abort(req)
+            if self.fair_guard is not None:
+                self.fair_guard.on_abort(req)
 
         if self.dllm_config is not None:
             for req in self.dllm_manager.pop_aborted_reqs(

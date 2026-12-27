@@ -6,6 +6,7 @@ check per call site.
 """
 
 from sglang.srt.debug.probe import (
+    emit_commit_tensors,
     emit_forward_metadata,
     emit_memory_state,
     emit_session_state,
@@ -18,6 +19,7 @@ from sglang.srt.debug.probe import (
 )
 
 __all__ = [
+    "emit_commit_tensors",
     "emit_forward_metadata",
     "emit_memory_state",
     "emit_session_state",

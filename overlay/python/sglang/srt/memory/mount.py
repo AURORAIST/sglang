@@ -26,9 +26,14 @@ Two orders are enforced here, because the protocol depends on them:
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import time
+from array import array
 from collections import deque
+from dataclasses import dataclass
+from functools import wraps
 from statistics import median
 from typing import Any, Optional
 
@@ -38,6 +43,94 @@ logger = logging.getLogger(__name__)
 
 # Control actions that reset the native KV while keeping the session alive.
 NATIVE_RESET_ACTIONS = frozenset({"publish", "kv_reset", "memory_read", "reset"})
+
+
+@dataclass
+class _DeferredPublish:
+    """A publish whose reply is owed by the merged commit forward it started."""
+
+    rid: str
+    session: str
+    recv_req: Any
+    envelope: dict
+
+
+@dataclass
+class _CommitYieldPlan:
+    """The two NextBatchPlan fields its caller consumes, with no prefill."""
+
+    running_batch: Any
+    batch_to_run: Any = None
+
+
+def _is_memt_request(req: Any) -> bool:
+    rid = getattr(req, "rid", None)
+    return isinstance(rid, str) and rid.startswith("memt|") and rid.count("|") == 3
+
+
+def _prefill_has_memt(batch: Any) -> bool:
+    continuing = getattr(batch, "chunked_req", None)
+    if continuing is not None and _is_memt_request(continuing):
+        return True
+    return any(_is_memt_request(req) for req in (getattr(batch, "reqs", None) or ()))
+
+
+def _commit_write_window_required(scheduler: Any, running_batch: Any) -> bool:
+    """Yield one scheduler turn between adjacent slices of one MemT prefill.
+
+    Native arbitration prefers a ready prefill over decode. Without this rule a
+    sliced prefill (a tiled commit, or a query chunked at the server budget)
+    wins every turn until its last slice, and decode starves for the whole
+    prefill. With QUERY_CHUNKS enabled, a completed MemT prefill batch also
+    yields once before the next waiting prefill, so a burst of short queries
+    cannot run back-to-back while decode waits. With no runnable decode the
+    yield would just waste a turn, so the prefill keeps going.
+    """
+    previous = scheduler.last_batch
+    if previous is None or not previous.forward_mode.is_extend():
+        return False
+    continuing = previous.chunked_req
+    depends_on_memt = (
+        getattr(scheduler, "_memt_prefill_pending", False)
+        or getattr(previous, "_memt_prefill", False)
+        or (continuing is not None and _is_memt_request(continuing))
+    )
+    if not depends_on_memt:
+        return False
+    # The native merge may already have filtered the continuing request out of
+    # previous.reqs; chunked_req remains the identity of the paused prefill.
+    return not running_batch.is_empty() and not running_batch.is_prefill_only
+
+
+def _install_commit_write_window(scheduler: Any) -> None:
+    original = getattr(type(scheduler), "get_new_batch_prefill", None)
+    if original is None or getattr(original, "_memt_write_window", False):
+        return
+
+    @wraps(original)
+    def get_new_batch_prefill(self, running_batch):
+        if _commit_write_window_required(self, running_batch):
+            # get_next_batch_to_run selects the running decode batch when this
+            # plan carries no prefill. The next turn sees a decode last_batch,
+            # so the following MemT prefill is admitted again.
+            self._memt_prefill_pending = False
+            return _CommitYieldPlan(running_batch=running_batch)
+        plan = original(self, running_batch)
+        batch = getattr(plan, "batch_to_run", None)
+        if batch is not None:
+            from sglang.srt.memory.runtime.features import enabled
+
+            marked = bool(enabled("QUERY_CHUNKS") and _prefill_has_memt(batch))
+            # The scheduler-level flag survives any native batch copy (for
+            # example under DP attention); the batch attribute keeps the unit
+            # contract explicit.
+            self._memt_prefill_pending = marked
+            if marked:
+                batch._memt_prefill = True
+        return plan
+
+    get_new_batch_prefill._memt_write_window = True
+    type(scheduler).get_new_batch_prefill = get_new_batch_prefill
 
 
 class SessionMemory:
@@ -69,10 +162,15 @@ class SessionMemory:
         # The session stays unreadable until it is confirmed, so a failed fan-out
         # leaves it closed rather than silently open.
         self.invalidation_pending: set[str] = set()
+        # The forward a publish turned into, and the publish replies it still
+        # owes. A merged commit answers only after its own forward ends.
+        self._merged_commit: set[str] = set()
+        self._deferred_publish: dict[str, _DeferredPublish] = {}
         from sglang.srt.memory.runtime.config import ShadowKVConfig
         from sglang.srt.memory.shadow_kv import ShadowKV
 
         self.shadow = ShadowKV(self, ShadowKVConfig.from_env())
+        _install_commit_write_window(scheduler)
 
     # -- read-only views used by the scheduler --
 
@@ -152,12 +250,16 @@ class SessionMemory:
     def _forget_session(self, session_id):
         if session_id in self.versions:
             self._audit_lifecycle("close", session_id)
+        self._fail_deferred_publish(
+            session_id, "The session closed before its commit was published"
+        )
         self.pending_commit.discard(session_id)
         self.publishing.discard(session_id)
         self.versions.pop(session_id, None)
         self.published.pop(session_id, None)
         self.invalidation_pending.discard(session_id)
         self.shadow.invalidate(session_id)
+        self._discard_commit_slot(session_id)
         self._stamp_version(session_id, None)
 
     def on_native_closed(self, session_id: str) -> None:
@@ -285,8 +387,16 @@ class SessionMemory:
                 # the client's publish only completes after the promotion.
                 started = time.monotonic()
                 self.note_publish(session)
+                # The kept segment is superseded by the version just published.
+                self._discard_commit_slot(session)
                 self.add_publish_stage(
                     session, "announce", (time.monotonic() - started) * 1000
+                )
+            else:
+                # A promotion the worker refused cannot leave the publish
+                # waiting for a reply that will never come.
+                self._fail_deferred_publish(
+                    session, "The worker refused to publish the transaction"
                 )
         if action == "abort" and ok:
             # The candidate is discarded, so the previously published state is
@@ -294,8 +404,19 @@ class SessionMemory:
             # session unreadable for the rest of its life.
             self.pending_commit.discard(session)
             self.shadow.invalidate(session)
+            self._discard_commit_slot(session)
+            # The transaction is gone, so the forward the publish started can
+            # only write rows of a dead candidate: drop it and answer the client.
+            self._stop_merged_commit(
+                session, "The publish was aborted before its forward finished"
+            )
         if action in {"reset", "kv_reset", "memory_read"} and ok:
             self.shadow.invalidate(session)
+            # The forward a publish is waiting on computed rows against KV that
+            # no longer exists, so its promotion could not be trusted anyway.
+            self._fail_deferred_publish(
+                session, "The publish's forward was invalidated by a KV reset"
+            )
             self._audit_lifecycle(action, session, reason="kv_invalidated")
 
     # -- request lifecycle --
@@ -323,7 +444,7 @@ class SessionMemory:
                 rid=rid,
                 abort_message="Memory requests carry their session in the request ID",
             )
-        if request.session in self.publishing:
+        if request.session in self.publishing and rid not in self._merged_commit:
             return AbortReq(
                 rid=rid, abort_message="The session is publishing its memory state"
             )
@@ -367,19 +488,80 @@ class SessionMemory:
                     rid=rid,
                     abort_message="A commit must not continue a native session",
                 )
-            if len(recv_req.input_ids or ()) != request.length:
+            carried = self._carry_commit_prefix(recv_req, request)
+            tokens = len(recv_req.input_ids or ())
+            if rid in self._merged_commit:
+                # The publish's own forward is sliced by the scheduler, so this
+                # request carries a prefix extension of its payload, never more.
+                if tokens > request.length + carried:
+                    return AbortReq(
+                        rid=rid, abort_message="A commit slice exceeds its payload"
+                    )
+            elif tokens != request.length + carried:
                 return AbortReq(
                     rid=rid,
                     abort_message="A commit must be one complete prefill",
                 )
             if getattr(self.scheduler, "chunked_prefill_size", None):
-                return AbortReq(
-                    rid=rid, abort_message="A commit cannot be split by chunked prefill"
-                )
+                from sglang.srt.memory.runtime.features import enabled, prefill_tile
+
+                if not enabled("QUERY_CHUNKS"):
+                    return AbortReq(
+                        rid=rid,
+                        abort_message="A commit cannot be split by chunked prefill",
+                    )
+                tile = prefill_tile()
+                if rid in self._merged_commit and not tile:
+                    return AbortReq(
+                        rid=rid,
+                        abort_message=(
+                            "Query chunking with a merged commit requires a commit prefill tile"
+                        ),
+                    )
+                if tile and self.scheduler.chunked_prefill_size < tile:
+                    return AbortReq(
+                        rid=rid,
+                        abort_message=(
+                            "Query chunk budget is smaller than the commit prefill tile"
+                        ),
+                    )
         elif params is not None and params.id != request.session:
             return AbortReq(rid=rid, abort_message="Memory request session mismatch")
         self._record_admission(rid, request.session)
         return None
+
+    def _carry_commit_prefix(self, recv_req: Any, request: Any) -> int:
+        """Prepend the prefix a kept commit slot already wrote to this segment.
+
+        Continuation is the per-segment path: a merged commit is one forward, so
+        it has nothing to continue and the native request keeps its own tokens.
+        A kept slot lets a segment extend the previous one as an ordinary
+        ``prefix + extend`` instead of starting from zero state, which is what
+        makes the segments compose the way one uninterrupted pass does.
+
+        Returns the number of tokens prepended, so admission can check the
+        request against the committed length it declares.
+        """
+        from sglang.srt.memory.runtime.features import commit_continuation, commit_merge
+
+        if commit_merge() or not commit_continuation():
+            # One forward per transaction means nothing is continued, and with
+            # the switch off a segment stands alone exactly as before.
+            return 0
+        if len(recv_req.input_ids or ()) != request.length:
+            return 0
+        cache = self._streaming_cache()
+        slot_of = getattr(cache, "commit_slot", None)
+        slot = slot_of(request.session) if callable(slot_of) else None
+        if slot is None or slot.kv is None or not slot.prefix_token_ids:
+            return 0
+        carried = tuple(slot.prefix_token_ids)
+        recv_req.input_ids = array("q", (*carried, *recv_req.input_ids))
+        record = self.runtime.worker_sessions.requests.get(recv_req.rid)
+        if record is not None:
+            # The step plan bills only the new tokens of the extension.
+            record.carried = len(carried)
+        return len(carried)
 
     def _record_admission(self, rid: str, session_id: str) -> None:
         """Remember the version this request reads, so its rows can be judged.
@@ -409,18 +591,26 @@ class SessionMemory:
         self.retire(rid)
 
     def on_retract(self, req: Any) -> None:
-        """Preemption frees KV but may be retried, except for a commit.
+        """Preemption frees KV but may be retried; a commit rolls its writes back.
 
         A query only reads published state, so keeping its prepared record lets
-        the retried forward plan it again. A commit writes its candidate slot;
-        retrying is only safe before any forward ran, and admission already
-        guarantees a commit is one unsplit prefill, so fence it conservatively.
+        the retried forward plan it again. A commit writes its candidate slot,
+        and the retried forward starts again from the payload's first token, so
+        the rows the earlier slices wrote are undone first. Fencing instead
+        would make one preemption abort a transaction that is still live.
         """
         record = self.runtime.worker_sessions.requests.get(req.rid)
         if record is None or record.complete:
             return
-        if record.request.operation == "commit":
-            self.retire(req.rid)
+        if record.request.operation != "commit" or not record.written:
+            return
+        self._control(
+            {
+                "action": "rewind",
+                "session": record.request.session,
+                "request_id": req.rid,
+            }
+        )
 
     def retire(self, rid: str, *, succeeded: bool = False) -> None:
         """Fence one memory request; late native steps then become no-ops."""
@@ -429,6 +619,7 @@ class SessionMemory:
         record = self.runtime.worker_sessions.requests.get(rid)
         if record is None:
             self.shadow.on_request_retired(rid, completed=succeeded)
+            self._settle_merged_commit(rid, succeeded)
             return
         self._retiring.add(rid)
         candidate_ready = False
@@ -451,8 +642,10 @@ class SessionMemory:
                 # Fail closed. The forward may have run, so the candidate could
                 # exist; without a successful fence there is no proof it does
                 # not. The session stays unreadable until an explicit publish
-                # succeeds or the session is closed.
+                # succeeds or the session is closed. The kept segment is dropped
+                # with it, since it holds rows of a candidate nobody owns.
                 self.pending_commit.add(record.request.session)
+                self._discard_commit_slot(record.request.session)
         finally:
             self._retiring.discard(rid)
             # Terminal requests that never reach the streaming save path (queue
@@ -461,6 +654,240 @@ class SessionMemory:
             self.shadow.on_request_retired(rid, completed=succeeded)
             if candidate_ready:
                 self.shadow.on_candidate_ready(record.request.session)
+            self._settle_merged_commit(rid, succeeded)
+
+    def defer_publish(self, envelope: dict, recv_req: Any) -> bool:
+        """Let the publish answer only after the forward it starts has run.
+
+        A merged commit buffers its segments and forwards them once, here. The
+        client's publish therefore cannot be answered by this call: its reply is
+        owed by that forward, and settlement happens when the request retires.
+        Returns True when the reply was deferred, so the caller answers nothing.
+        """
+        from sglang.srt.memory.runtime.features import commit_merge
+
+        if not commit_merge():
+            return False
+        session, transaction = envelope.get("session"), envelope.get("transaction")
+        if session is None or transaction is None:
+            return False
+        sessions = self.runtime.worker_sessions
+        if session not in sessions.transactions:
+            return False
+        total = sessions.buffered_length(session, transaction)
+        if not total:
+            return False
+        # Refuse before the buffer is handed over: a payload that cannot run as
+        # one forward leaves the transaction intact, so the client can still
+        # abort or publish something shorter.
+        self._check_merged_payload(total)
+        payload = sessions.take_payload(session, transaction)
+        merged = self._merged_request(session, transaction, len(payload))
+        rid = merged.rid
+        entry = _DeferredPublish(rid, session, recv_req, dict(envelope))
+        # The session is publishing from here on: nothing else of it may run
+        # until the merged forward and its promotion are done.
+        self.publishing.add(session)
+        self._merged_commit.add(rid)
+        try:
+            self._control(
+                {
+                    "action": "prepare",
+                    "session": session,
+                    "request_id": rid,
+                    "transaction": transaction,
+                    "receipt": merged.nonce,
+                }
+            )
+            self._enqueue_merged_commit(rid, payload)
+        except BaseException:
+            self._merged_commit.discard(rid)
+            self.publishing.discard(session)
+            # The forwarded request owns the transaction's payload, so the
+            # transaction can no longer publish a part of it: fence the request
+            # so its receipt is aborted rather than left pending.
+            try:
+                self.retire(rid)
+            except Exception:
+                logger.warning("Merged commit cleanup failed for %s", rid, exc_info=True)
+            raise
+        self._deferred_publish[rid] = entry
+        return True
+
+    def _check_merged_payload(self, total: int) -> None:
+        """Refuse a payload the scheduler could not forward in one request."""
+        from sglang.srt.memory.runtime.features import prefill_tile
+
+        # A tile bound forwards the payload in bounded slices, so the step
+        # budget bounds one slice, not the payload: what the whole merge has to
+        # fit is the request's own context. Without a tile the merge really is
+        # one prefill step and has to fit the step budget.
+        if not prefill_tile():
+            limit = getattr(self.scheduler, "max_prefill_tokens", None)
+            if isinstance(limit, int) and limit > 0 and total > limit:
+                raise ValueError(
+                    f"A merged commit of {total} tokens exceeds max_prefill_tokens={limit}"
+                )
+        if getattr(self.scheduler, "chunked_prefill_size", None):
+            from sglang.srt.memory.runtime.features import enabled
+
+            if not enabled("QUERY_CHUNKS"):
+                raise ValueError("A merged commit cannot be split by chunked prefill")
+            tile = prefill_tile()
+            if not tile:
+                raise ValueError(
+                    "Merged commit under query chunking requires MEMT_PREFILL_TILE > 0"
+                )
+            if self.scheduler.chunked_prefill_size < tile:
+                raise ValueError(
+                    "Query chunk budget must be at least the commit prefill tile"
+                )
+        longest = getattr(self.scheduler, "max_req_input_len", None)
+        if isinstance(longest, int) and longest > 0 and total >= longest:
+            raise ValueError(
+                f"A merged commit of {total} tokens exceeds max_req_input_len={longest}"
+            )
+
+    @staticmethod
+    def _merged_request(session: str, transaction: str, total: int):
+        """The one native request a buffered transaction is forwarded as."""
+        from sglang.srt.memory.protocol import MemoryRequest
+
+        nonce = hashlib.sha256(
+            f"{session}\x00{transaction}\x00commit-merge".encode()
+        ).hexdigest()[:32]
+        return MemoryRequest(session, "commit", nonce, length=total)
+
+    def _enqueue_merged_commit(self, rid: str, payload: list) -> None:
+        """Hand the payload to the scheduler as one request, sliced if asked."""
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.memory.runtime.features import prefill_tile
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # It generates nothing: the request exists to run the payload's prefill.
+        tile = prefill_tile()
+        zero_prefix = os.environ.get("MEMT_DEBUG_PREFILL_TILE_ZERO_PREFIX", "")
+        rid_parts = rid.split("|")
+        if (
+            zero_prefix
+            and len(rid_parts) > 1
+            and rid_parts[1].startswith(zero_prefix)
+        ):
+            tile = 0
+        sampling = SamplingParams(max_new_tokens=1, n=1, ignore_eos=False)
+        sampling.normalize(getattr(self.scheduler, "tokenizer", None))
+        native = TokenizedGenerateReqInput(
+            rid=rid,
+            input_text=None,
+            input_ids=array("q", payload),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=sampling,
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=None,
+            priority=None,
+            chunk_tokens=tile,
+        )
+        rejection = self.scheduler.handle_generate_request(native)
+        if rejection is not None:
+            # The scheduler refused it, so nothing will ever write the payload.
+            raise RuntimeError(
+                f"Merged commit was not admitted: {rejection.abort_message}"
+            )
+
+    def _settle_merged_commit(self, rid: str, succeeded: bool) -> None:
+        """Answer the publish whose forward just retired."""
+        entry = self._deferred_publish.pop(rid, None)
+        if entry is None:
+            return
+        self._merged_commit.discard(rid)
+        if not succeeded:
+            # Part of the payload never reached the candidate, so promoting it
+            # would publish a prefix of the transaction's tokens.
+            self.publishing.discard(entry.session)
+            self._reply(
+                entry,
+                ok=False,
+                error="The merged commit forward did not finish; abort the transaction",
+                error_type="SessionError",
+            )
+            return
+        from sglang.srt.memory.control import execute_control
+
+        try:
+            result = execute_control(self.scheduler, entry.envelope)
+        except Exception as error:
+            self.publishing.discard(entry.session)
+            self._reply(
+                entry, ok=False, error=str(error), error_type=type(error).__name__
+            )
+        else:
+            self._reply(entry, ok=True, result=result)
+
+    def _stop_merged_commit(self, session_id: str, message: str) -> None:
+        """Drop a session's queued merged forward and fail the publish it owes."""
+        for rid, entry in list(self._deferred_publish.items()):
+            if entry.session != session_id:
+                continue
+            del self._deferred_publish[rid]
+            self._merged_commit.discard(rid)
+            self.publishing.discard(session_id)
+            try:
+                from sglang.srt.managers.io_struct import AbortReq
+
+                self.scheduler.abort_request(AbortReq(rid=rid))
+            except Exception:
+                logger.warning(
+                    "Merged commit abort failed for %s", rid, exc_info=True
+                )
+            self._reply(entry, ok=False, error=message, error_type="SessionError")
+
+    def _reply(
+        self,
+        entry: _DeferredPublish,
+        *,
+        ok: bool,
+        result: Any = None,
+        **error,
+    ) -> None:
+        """Send the publish reply the merged forward was owing."""
+        from sglang.srt.managers.io_struct import GetInternalStateReqOutput
+
+        state = dict(
+            rank=getattr(getattr(self.scheduler, "ps", None), "dp_rank", 0) or 0,
+            ok=ok,
+            result=result,
+        )
+        state.update(error)
+        try:
+            output = GetInternalStateReqOutput(
+                rid=entry.recv_req.rid, internal_state=state
+            )
+            self.scheduler.ipc_channels.send_to_tokenizer.send_output(
+                output, entry.recv_req
+            )
+        except (AttributeError, OSError):
+            # The client is gone; the publish cannot be answered any more.
+            logger.warning(
+                "Publish reply could not be sent for %s",
+                entry.session,
+                exc_info=True,
+            )
+
+    def _fail_deferred_publish(self, session_id: str, message: str) -> None:
+        """Fail every publish still owed for a session that cannot settle it."""
+        for rid, entry in list(self._deferred_publish.items()):
+            if entry.session != session_id:
+                continue
+            del self._deferred_publish[rid]
+            self._merged_commit.discard(rid)
+            self.publishing.discard(session_id)
+            self._reply(entry, ok=False, error=message, error_type="SessionError")
 
     # -- internals --
 
@@ -470,6 +897,9 @@ class SessionMemory:
         self._stamp_version(session_id, self.published[session_id])
 
     def can_evict(self, session_id: str) -> bool:
+        workers = getattr(self.runtime, "worker_sessions", None)
+        if session_id in getattr(workers, "pending_kv_reopen", {}):
+            return False
         return all(
             session_id not in pending
             for pending in (
@@ -482,6 +912,31 @@ class SessionMemory:
 
     def get_published_version(self, session_id: str) -> int:
         return self.published.get(session_id, 0)
+
+    def capacity_snapshot(self) -> dict:
+        """Effective per-rank pools as allocated, not the declared shape."""
+        workers = getattr(self.runtime, "worker_sessions", None)
+        pool = getattr(workers, "pool", None)
+        if pool is None:
+            return {}
+        residency = getattr(workers, "residency", None)
+        host = getattr(residency, "host", None)
+        session_bytes = getattr(host, "slot_bytes", None)
+        if not session_bytes:
+            from sglang.srt.memory.runtime.state import state_bytes_per_session
+
+            session_bytes = state_bytes_per_session(pool.layer_shapes)
+        host_slots = int(getattr(host, "max_slots", 0) or 0) if host is not None else 0
+        return {
+            "resident_slots": int(getattr(pool, "max_published", 0)),
+            "candidate_slots": int(getattr(pool, "max_commits", 0)),
+            "host_slots": host_slots,
+            "host_bytes": host_slots * session_bytes,
+            "session_bytes": session_bytes,
+            # Host slots carry the cold set, same-version replicas and the one
+            # slot a restore needs beyond its source.
+            "restore_scratch_slots": 1 if host_slots else 0,
+        }
 
     def resource_snapshot(self) -> dict:
         """Read-only resource accounting for native SGLang monitoring."""
@@ -576,6 +1031,13 @@ class SessionMemory:
         if hasattr(inner, "set_memory_version"):
             return inner
         return None
+
+    def _discard_commit_slot(self, session_id: str) -> None:
+        """Drop the committed segment a session kept for continuation."""
+        cache = self._streaming_cache()
+        discard = getattr(cache, "discard_commit_slot", None)
+        if discard is not None:
+            discard(session_id)
 
     def _audit_lifecycle(self, action: str, session_id: str, **fields) -> None:
         """Observation only: which state change actually took effect, and when."""

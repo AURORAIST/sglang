@@ -20,7 +20,7 @@ class StepPlan:
     token_count: int
 
     @classmethod
-    def from_batch(cls, batch) -> "StepPlan":
+    def from_batch(cls, batch, commit_prefixes=None) -> "StepPlan":
         # fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1:
         # forward_batch_info.py:454,476-477,493; DP idle conversion:1273-1324.
         mode = batch.forward_mode
@@ -59,12 +59,25 @@ class StepPlan:
                 touched.add(request.session)
                 if request.operation == "commit" and decode:
                     raise ValueError("commit cannot decode")
-                if request.operation == "commit" and (
-                    prefix != 0 or length != request.length
-                ):
-                    raise ValueError(
-                        "Commit was split or has a cached prefix; no state published"
-                    )
+                # A commit segment that continues the previous one arrives with
+                # that prefix in its own input, so the step sees prefix > 0 while
+                # it still bills only the new tokens. The carried length comes
+                # from admission: it is the only place that knows what was
+                # prepended.
+                carried = (
+                    0 if commit_prefixes is None else int(commit_prefixes.get(rid, 0))
+                )
+                if request.operation == "commit" and prefix != carried:
+                    # The scheduler slices one commit payload into prefills of
+                    # its own: a slice is a prefix extension of the same native
+                    # request, so the prefix is what the earlier slices already
+                    # wrote and the rows are the next slice of the payload. A
+                    # prefix that admission did not write (a cached one) has no
+                    # matching rows in the candidate and cannot be continued.
+                    if prefix + length > request.length:
+                        raise ValueError(
+                            "A commit slice lies outside its payload; no state published"
+                        )
                 samples.append(Sample(request, offset, offset + length, prefix, decode))
             offset += length
         non_padding = getattr(batch, "num_token_non_padded_cpu", None)

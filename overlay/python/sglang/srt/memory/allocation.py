@@ -14,6 +14,7 @@ leave partial resources behind on failure, so a retry would double-charge.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
@@ -81,6 +82,7 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
     from sglang.srt.memory.runtime.config import (
         RuntimeConfig,
         auto_eviction_enabled,
+        effective_resident_slots,
         gpu_published_slots,
         host_capacity_bytes,
     )
@@ -96,10 +98,55 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
     config = RuntimeConfig.from_hf_config(
         getattr(runner.model_config, "hf_config", None)
     )
+    pools = config.pools()
     session_bytes = state_bytes_per_session(shapes)
     fraction = runner.server_args.mem_fraction_static
-    gpu_slots = gpu_published_slots(config.max_sessions_per_rank)
+    resident_slots = effective_resident_slots(pools["resident_slots"], session_bytes)
+    gpu_slots = gpu_published_slots(
+        config.max_sessions_per_rank,
+        resident_slots,
+        session_bytes=session_bytes,
+    )
+    host_slots = pools["host_slots"]
+    required = 0
+    if config.max_sessions_per_rank > gpu_slots and auto_eviction_enabled():
+        # Restore makes room before it consumes its host source, so the host tier
+        # needs one slot beyond the sessions that cannot sit on the GPU.
+        required = config.max_sessions_per_rank - gpu_slots + 1
+        if required > host_slots:
+            # The declared pool is a floor, not a ceiling: a deployment that
+            # raises the session count without resizing the pool would otherwise
+            # fail on a number it can compute itself.
+            logger.info(
+                "memt host pool raised from %d to %d slots (%d sessions over "
+                "%d GPU slots)",
+                host_slots,
+                required,
+                config.max_sessions_per_rank,
+                gpu_slots,
+            )
+            host_slots = required
     host_bytes = host_capacity_bytes()
+    if host_bytes:
+        # The host pool holds at most ``host_slots`` offloaded sessions, so the
+        # declared slot count and the byte budget both bound it.
+        host_bytes = min(host_bytes, host_slots * session_bytes)
+    if required and host_bytes < required * session_bytes:
+        raise ValueError(
+            f"MemT needs {required} host slots including restore scratch "
+            f"({required * session_bytes} bytes), got {host_bytes} bytes"
+        )
+    logger.info(
+        "memt capacity: sessions=%d gpu_slots=%d resident_cap=%d host_slots=%d "
+        "host_bytes=%d session_bytes=%d kv_units=%d",
+        config.max_sessions_per_rank,
+        gpu_slots,
+        resident_slots,
+        host_slots,
+        host_bytes,
+        session_bytes,
+        pools["kv_units"],
+    )
     layout = (
         tuple(sorted(shapes.items())),
         config,
@@ -109,6 +156,14 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         host_bytes,
         auto_eviction_enabled(),
     )
+    pool_type = StatePool
+    if os.environ.get("MEMT_UNIFIED_POOL", "0") != "0":
+        from .experimental.unified_pool import UnifiedPoolConfig, pool_factory
+
+        paging = UnifiedPoolConfig.from_env()
+        layout += (paging,)
+        pool_type = pool_factory(paging)
+        logger.info("MemT unified MEM storage enabled: %s", paging)
     _check_rank_layout(layout)
 
     free_before = _measure_free_gib(runner)
@@ -133,7 +188,7 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
         if runner.device == "cuda"
         else torch.device(runner.device)
     )
-    pool = StatePool(
+    pool = pool_type(
         shapes,
         max_sessions_per_rank=config.max_sessions_per_rank,
         max_inflight_commits_per_rank=config.max_inflight_commits_per_rank,
@@ -142,9 +197,9 @@ def allocate_memory_state(runner: Any) -> Optional[MemoryAllocation]:
     )
     runtime = MemoryRuntime(pool)
     if host_bytes:
-        from sglang.srt.memory.runtime.residency import ResidencyManager
+        from sglang.srt.memory.system import new_tier_manager
 
-        runtime.worker_sessions.residency = ResidencyManager(
+        runtime.worker_sessions.residency = new_tier_manager(
             runtime.worker_sessions, host_bytes
         )
     host = MemoryHost(runtime)
@@ -180,6 +235,12 @@ def finalize_memory_state(runner: Any, allocation: Optional[MemoryAllocation]) -
             f"SGLang max_total_num_tokens={tokens} is below "
             f"memt_runtime.min_kv_tokens={allocation.config.min_kv_tokens}; "
             "reduce max_sessions_per_rank and check --max-total-tokens."
+        )
+    if tokens < allocation.config.kv_units:
+        raise MemoryError(
+            f"SGLang max_total_num_tokens={tokens} is below the declared "
+            f"memt_runtime.kv_units={allocation.config.kv_units}; the pool L1 "
+            "declares is not actually available on this device."
         )
     hooks = getattr(runner.model, "_memory_hooks", None)
     if hooks is not None:

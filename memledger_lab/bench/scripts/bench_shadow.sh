@@ -9,7 +9,7 @@
 # Modes:
 #   preempt     - §5.2 Shadow KV Preemption / Chunking experiment (shadow_preempt.py)
 #   e5          - §5.3 Cost Model Verification (shadow_e5_lab.py)
-#   dataset     - Dataset Replay (nano500/nano5000) using bench.py
+#   dataset     - Dataset Replay (nano500/nano5000) using pipeline.py
 #   basic       - End-to-end Shadow KV vs Baseline (shadow_lab.py)
 #
 # Hyperparameters (Override via ENV):
@@ -31,7 +31,7 @@ cd "$SCRIPT_DIR/.."
 
 PY="${SHADOW_PY:-$SCRIPT_DIR/../../../.venvs/memtsglang/bin/python}"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
-TRACE_ROOT="${MEMT_TRACE_ROOT:-$PROJECT_ROOT/1211/dataset/traces}"
+TRACE_ROOT="${MEMT_TRACE_ROOT:-$PROJECT_ROOT/dataset/traces}"
 MODEL="${MEMT_MODEL:-$PROJECT_ROOT/models/MemT-1.0-Nano}"
 RUN_ROOT="${MEMT_RUN_ROOT:-$PROJECT_ROOT/experiment-runs}"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
@@ -161,7 +161,7 @@ run_arm() {
             ;;
         dataset)
             local trace_name="${TRACE_NAME:-nano500}"
-            "$PY" python/bench.py run --url "$URL" --trace "$TRACE_ROOT/$trace_name" \
+            "$PY" ../pipeline.py run --url "$URL" --trace "$TRACE_ROOT/$trace_name" \
                 --out "$arm_dir" --label "$arm_label" --waves 1 --profile small
             ;;
     esac

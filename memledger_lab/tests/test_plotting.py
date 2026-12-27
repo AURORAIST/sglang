@@ -1,4 +1,5 @@
 import json
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -14,7 +15,7 @@ def test_line_chart_writes_a_self_contained_svg(tmp_path):
             {"name": "A-C", "points": [(0, 0.0), (1, 0.0), (2, 0.0)]},
         ],
         path,
-        title="divergence",
+        title="divergence <= threshold",
         x_label="layer",
         y_label="relative L2 error",
         log_y=True,
@@ -24,6 +25,7 @@ def test_line_chart_writes_a_self_contained_svg(tmp_path):
     assert text.startswith("<svg")
     assert text.rstrip().endswith("</svg>")
     assert "A-B" in text and "divergence" in text
+    ET.parse(path)
 
 
 def test_empty_input_is_rejected(tmp_path):

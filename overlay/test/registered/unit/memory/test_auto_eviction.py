@@ -187,7 +187,7 @@ def test_automatic_eviction_is_opt_in(monkeypatch):
 
 
 def test_lru_orders_only_eligible_sessions_and_removes_closed_entries():
-    from sglang.srt.memory.runtime.policy import LRUPolicy
+    from sglang.srt.memory.scheduler.lru import LRUPolicy
 
     policy = LRUPolicy()
     for session in ("a", "b", "c"):
@@ -200,6 +200,39 @@ def test_lru_orders_only_eligible_sessions_and_removes_closed_entries():
     policy.on_create("d")
     policy.on_create("b")
     assert policy.order_candidates(["b", "d", "c", "a"]) == ["d", "b", "a", "c"]
+
+
+@pytest.mark.parametrize("policy_name", ["drf", "space-fair"])
+def test_fair_policies_evict_the_over_share_tenant_not_the_lru_session(
+    monkeypatch, policy_name
+):
+    monkeypatch.setenv("MEMT_POLICY", policy_name)
+    sessions, call = _worker(monkeypatch, gpu_slots=3)
+    from sglang.srt.memory.ledger.stats import registry
+
+    names = ("quiet-0", "heavy-0", "heavy-1")
+    for session in names:
+        call(session, "create")
+        registry.bind(session, tenant_id=session.rsplit("-", 1)[0])
+        rid = f"memt|{session}|query|first"
+        call(session, "prepare", request_id=rid)
+        sessions.note_request_access(rid)
+        call(session, "fence", request_id=rid)
+    call("heavy-2", "create")
+    registry.bind("heavy-2", tenant_id="heavy")
+
+    # Quiet is the global LRU victim, but heavy owns two of three slots. Both
+    # fair policies must take one of heavy's slots; DRF ties recency inside it.
+    assert call("heavy-2", "make_gpu_room", migration_id="fair") == {
+        "evicted": "heavy-0"
+    }
+    assert set(sessions.pool.sessions) == {"quiet-0", "heavy-1"}
+    resources = sessions.residency.tenant_resources(
+        lambda session: session.rsplit("-", 1)[0]
+    )
+    assert resources["gpu"]["used_slots"] == {"quiet": 1, "heavy": 1}
+    assert resources["dram"]["used_slots"] == {"heavy": 1}
+    assert resources["kv_tokens"] is None
 
 
 def test_restore_and_unexecuted_prepare_do_not_touch_lru(monkeypatch):

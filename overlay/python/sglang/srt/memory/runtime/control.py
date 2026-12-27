@@ -28,16 +28,19 @@ from sglang.srt.memory.runtime.config import (
     coordinated_admission,
     host_capacity_bytes,
 )
-from sglang.srt.memory.runtime.kv import (
+from sglang.srt.memory.kv.session import (
     close_kv,
     kv_status,
     open_kv,
     reclaim_kv,
     reset_kv,
 )
-from sglang.srt.memory.runtime.metrics import observe_placement, observe_publish
+from sglang.srt.memory.metrics import observe_placement, observe_publish
 from sglang.srt.memory.runtime.snapshots import load_snapshot, save_snapshot
-from sglang.srt.memory.runtime.stats import accounting
+from sglang.srt.memory.ledger.stats import accounting, registry
+from sglang.srt.memory.lifecycle.states import CommitPhase, RequestPhase
+from sglang.srt.memory.resource import PoolKind
+from sglang.srt.memory.resource.adapters import kv_bytes_per_token
 
 PREFIX = "memt-control-v1:"
 
@@ -116,6 +119,10 @@ class ControlChannel:
     def receive(self, message):
         pending = self.pending.get(message.rid)
         value = message.internal_state
+        if value.get("deferred"):
+            # The worker started work of its own and has not made a reply yet;
+            # resolving now would report an unfinished action as its outcome.
+            return
         if pending and value["rank"] == pending[0] and not pending[1].done():
             pending[1].set_result(value)
 
@@ -128,9 +135,40 @@ class WorkerControl:
         if self.sessions.residency is None:
             capacity = host_capacity_bytes()
             if capacity:
-                from sglang.srt.memory.runtime.residency import ResidencyManager
+                from sglang.srt.memory.system import new_tier_manager
 
-                self.sessions.residency = ResidencyManager(self.sessions, capacity)
+                self.sessions.residency = new_tier_manager(self.sessions, capacity)
+
+    def _reset_identity(self, envelope):
+        sid = envelope["session"]
+        return (self.sessions.instances.get(sid), envelope["action"],
+                envelope.get("transaction"), envelope.get("memory_read"),
+                envelope.get("enabled"))
+
+    def _reset_native(self, envelope):
+        reset_kv(self.scheduler, envelope["session"],
+                 pending=self.sessions.pending_kv_reopen,
+                 operation=self._reset_identity(envelope))
+
+    def _guard_reopen(self, envelope):
+        sid = envelope.get("session")
+        pending = getattr(self.sessions, "pending_kv_reopen", {}).get(sid)
+        if pending is None:
+            return
+        action = envelope["action"]
+        self.sessions.require(sid, envelope.get("instance"))
+        if pending[0] != self.sessions.instances.get(sid):
+            raise SessionError("Native KV reopen belongs to another instance")
+        if action in ("status", "fence"):
+            return
+        if self.scheduler.session_controller.get(sid) is not None:
+            raise SessionError("Conflicting native session during KV reopen")
+        if action == "close":
+            return
+        if action == "abort" and pending[1] == "publish" and pending[2] == envelope.get("transaction"):
+            return
+        if pending != self._reset_identity(envelope):
+            raise SessionError("Native KV reopen required; retry original action or close")
 
     def dispatch(self, envelope):
         handlers = {
@@ -138,6 +176,7 @@ class WorkerControl:
             "begin": "_begin",
             "prepare": "_prepare",
             "fence": "_fence",
+            "rewind": "_rewind",
             "publish": "_publish",
             "abort": "_abort",
             "status": "_status",
@@ -152,10 +191,12 @@ class WorkerControl:
             "restore": "_migrate",
             "ensure_gpu": "_migrate",
             "make_gpu_room": "_migrate",
+            "set_config": "_set_config",
         }
         action = envelope["action"]
         if action not in handlers:
             raise ValueError("Unknown MemT control action")
+        self._guard_reopen(envelope)
         instance = envelope.get("instance")
         if (
             instance is not None
@@ -166,7 +207,34 @@ class WorkerControl:
             if action != "close" or self.sessions.contains(session):
                 self.sessions.require(session, instance)
         start_ns = time.monotonic_ns()
+        policy = getattr(self.scheduler, "vdq", None)
+        rows = envelope.get("vdq_plan") if action == "prepare" else None
+        if rows is not None:
+            from sglang.srt.memory.planning import validate_plan
+            validate_plan(rows)
+            if not getattr(getattr(policy, "params", None), "multi_version", False):
+                raise ValueError("memt_plan requires enabled VDQ multiversion")
+            sid = envelope["session"]
+            if rows[0][0] != self.scheduler.memory.published.get(sid, 0):
+                raise SessionError("VDQ plan has a stale or unpublished base")
         result = getattr(self, handlers[action])(envelope)
+        if action == "prepare" and getattr(policy, "planner", None) is not None:
+            if getattr(getattr(self.scheduler,"ps",None),"attn_tp_rank",0)==0:
+                policy.planner.prepared_at(envelope["request_id"], start_ns / 1e9)
+        if getattr(getattr(policy, "params", None), "multi_version", False):
+            sid = envelope.get("session")
+            if action in ("publish", "abort", "close", "reset", "import", "create"):
+                policy.forecasts.pop(sid, None)
+            elif action == "prepare":
+                op = MemoryRequest.from_rid(envelope["request_id"]).operation
+                if rows is not None:
+                    policy.forecasts[sid] = (rows, op, envelope.get("transaction"))
+                elif op != "shadow":
+                    old = policy.forecasts.get(sid)
+                    # A merged forward keeps its own buffered transaction's plan.
+                    if not (old and op == old[1] == "commit" and old[2]
+                            and old[2] == envelope.get("transaction")):
+                        policy.forecasts.pop(sid, None)
         duration_ns = time.monotonic_ns() - start_ns
         envelope["_duration_ns"] = duration_ns
 
@@ -197,16 +265,28 @@ class WorkerControl:
         prepared request that never ran must not look like a read or a write.
         """
         stats = accounting(self.scheduler)
-        if stats is None:
-            return
         session = envelope.get("session")
         if not isinstance(session, str):
             return
         tenant = envelope.get("tenant_id")
         instance = envelope.get("instance")
         duration_ns = envelope.get("_duration_ns", 0)
+        # The counters are one account per DP rank, but the tenant binding is
+        # the scheduling identity and has to be identical on every TP rank.
+        if action == "close":
+            registry.forget_tenant(session)
+        else:
+            registry.learn_tenant(session, tenant)
+        if stats is None:
+            return
         if action == "create":
             stats.bind(session, tenant, envelope.get("instance"))
+        elif action == "close":
+            # The lifecycle ended: retire the account instead of observing it,
+            # or /memt/stats keeps listing a session that no longer exists.
+            stats.release(session)
+            stats.drop_session(session)
+            return
         else:
             stats.observe(session, tenant)
         if action in ("begin", "publish", "abort"):
@@ -221,8 +301,22 @@ class WorkerControl:
                 stages=envelope.get("_stages"),
                 kv_reset=bool(envelope.get("_kv_reset", False)),
             )
+            stats.track_lifecycle(
+                "commit",
+                envelope.get("transaction"),
+                {
+                    "begin": CommitPhase.CANDIDATE,
+                    "publish": CommitPhase.PUBLISHED,
+                    "abort": CommitPhase.ABORTED,
+                }[action],
+            )
             if action == "publish":
                 observe_publish()
+                self._credit_publish_slot(stats, session, tenant)
+        elif action == "prepare":
+            stats.track_lifecycle(
+                "request", envelope.get("request_id"), RequestPhase.PREFILL
+            )
         elif action == "fence":
             self._account_request(stats, envelope, tenant)
         elif action in ("kv_reset", "reset", "kv_reclaim"):
@@ -247,16 +341,57 @@ class WorkerControl:
             self._observe_placement()
             self._observe_residency(stats, session, tenant, instance)
 
+    def _credit_publish_slot(self, stats, session, tenant):
+        """只有发布槽确实满额时，publish 才算“占到别人腾出的槽”。
+
+        记账发生在 handler 返回之后，因此这里只能看到发布后的占用；用
+        ``>= max_published`` 判断，宁可漏记（落成 unclaimed）也不虚记得益。
+        """
+        pool = getattr(self.sessions, "pool", None)
+        if pool is None:
+            return
+        occupied = len(getattr(pool, "sessions", {}) or {})
+        capacity = int(getattr(pool, "max_published", 0) or 0)
+        if capacity and occupied >= capacity:
+            stats.transfers.take(session=session, tenant=tenant or "")
+
+    def _record_kv_release(self, session, tokens):
+        """KV 回收是独立的受损事件：Mem 槽还在，但这一版 KV 没了。
+
+        代价此刻不可知（取决于下次是否重放），所以只记 token 与字节，ns 记 0，
+        汇总里用 harm_tokens 呈现，不用假的时长充数。
+        """
+        stats = accounting(self.scheduler)
+        if stats is None or not tokens:
+            return
+        stats.transfers.release(
+            session=session,
+            tenant=stats.tenant_of.get(session, ""),
+            bytes=0,
+            cost_ns=0,
+            pool=PoolKind.KV,
+            tokens=int(tokens),
+            units=int(tokens),
+        )
+
     def _account_request(self, stats, envelope, tenant):
         outcome = envelope.get("outcome")
         if outcome not in ("completed", "aborted"):
             # A recovery fence does not describe a client request.
             return
+        request_id = envelope.get("request_id")
+        stats.track_lifecycle("request", request_id, RequestPhase.DECODE)
+        stats.track_lifecycle(
+            "request",
+            request_id,
+            RequestPhase.FENCED if outcome == "completed" else RequestPhase.ABORTED,
+        )
         request = MemoryRequest.from_rid(envelope["request_id"])
         instance = envelope.get("instance")
         prompt_tokens = envelope.get("prompt_tokens")
         reused_tokens = envelope.get("reused_tokens")
         latency_ms = float(envelope.get("latency_ms") or 0.0)
+        at_ns = envelope.get("arrival_ns")
         if outcome == "aborted":
             stats.record_abort(
                 request.session,
@@ -277,6 +412,7 @@ class WorkerControl:
                 transaction_id=transaction.id if transaction is not None else None,
                 instance=instance,
                 duration_ms=latency_ms,
+                at_ns=at_ns,
             )
             return
         read_tokens = (
@@ -294,6 +430,7 @@ class WorkerControl:
             nonce=request.nonce,
             instance=instance,
             duration_ms=latency_ms,
+            at_ns=at_ns,
         )
         if request.session not in self.runtime.kv_sessions:
             return
@@ -351,6 +488,18 @@ class WorkerControl:
             slot_bytes if resident else 0,
             tenant_id=tenant,
             instance=instance,
+        )
+        kv_bytes = 0
+        per_token = kv_bytes_per_token(self.scheduler)
+        if per_token:
+            try:
+                kv_bytes = int(kv_status(self.scheduler, session)["cached_tokens"]) * per_token
+            except Exception:  # noqa: BLE001 - a session without KV holds none
+                kv_bytes = 0
+        stats.place_session(
+            session,
+            mem_bytes=slot_bytes if resident else 0,
+            kv_bytes=kv_bytes,
         )
         residency = self.sessions.residency
         host = residency.host if residency is not None else None
@@ -414,6 +563,9 @@ class WorkerControl:
                 envelope["request_id"],
                 envelope.get("transaction"),
                 receipt=envelope.get("receipt"),
+                # Carried only by a commit segment whose forward is the
+                # publish's: it names the tokens that segment contributes.
+                payload=envelope.get("input_ids"),
             ),
         )
 
@@ -451,7 +603,7 @@ class WorkerControl:
             raise ValueError("Invalid MemT admission_id")
         if residency is None or residency.eviction is None:
             raise SessionError("Coordinated MemT admission requires automatic eviction")
-        from sglang.srt.memory.runtime.residency import MigrationPending
+        from sglang.srt.memory.mem.residency import MigrationPending
 
         residency._check_topology(self.scheduler)
         begin = envelope["action"] == "begin"
@@ -546,6 +698,11 @@ class WorkerControl:
         self.sessions.require(envelope["session"])
         self._retire(envelope["session"], envelope.get("request_id"))
 
+    def _rewind(self, envelope):
+        """Undo the writes a preempted commit slice left in its candidate."""
+        self.sessions.require(envelope["session"])
+        self.sessions.rewind(envelope["request_id"])
+
     def _migrate(self, envelope):
         migration_id = envelope.get("migration_id")
         version = envelope.get("expected_version")
@@ -567,7 +724,7 @@ class WorkerControl:
         return self._run_migration(envelope, migration_id, version)
 
     def _run_migration(self, envelope, migration_id, version):
-        from sglang.srt.memory.runtime.residency import MigrationPending
+        from sglang.srt.memory.mem.residency import MigrationPending
 
         session = envelope["session"]
         residency = self.sessions.residency
@@ -590,6 +747,7 @@ class WorkerControl:
                 migration_id,
                 version,
                 instance=envelope.get("instance"),
+                request_id=envelope.get("request_id"),
             )
         except MigrationPending:
             raise
@@ -609,6 +767,7 @@ class WorkerControl:
         memory_read = envelope.get("memory_read")
         memory = getattr(self.scheduler, "memory", None)
         stages: dict = {}
+        kv_reset = False
         enqueued = envelope.get("enqueued_ns")
         if isinstance(enqueued, int):
             stages["queue_wait"] = round(
@@ -631,8 +790,10 @@ class WorkerControl:
                 raise SessionError("Fence completed requests before publishing")
             lap("active_check")
             if session in self.runtime.kv_sessions:
-                self.sessions.transaction(session, envelope["transaction"])
-                reset_kv(self.scheduler, session)
+                # Reject invalid receipts and pinned generations before native close.
+                self.sessions.validate_publish(session, envelope["transaction"])
+                self._reset_native(envelope)
+                kv_reset = True
             lap("reset_kv")
             self.sessions.publish(session, envelope["transaction"])
             lap("publish")
@@ -644,19 +805,35 @@ class WorkerControl:
             # The accounting pass runs after this handler returns and needs the
             # same stages and reset outcome; carry them on the envelope.
             envelope["_stages"] = stages
-            envelope["_kv_reset"] = session in self.runtime.kv_sessions
+            envelope["_kv_reset"] = kv_reset
             # CL8: the same stages are the publish domain's waiting cost.
             from sglang.srt.ledger.integration import record_publish
 
             record_publish(
                 getattr(self.scheduler, "cost_tracker", None), session, stages
             )
+            if os.environ.get("MEMT_DEBUG_PUBLISH_STAGES") == "1":
+                # Stage split is the only way to attribute a cold publish
+                # without a profiler attached to the worker process.
+                logger.info("publish stages %s session=%s", stages, session)
 
     def _abort(self, envelope):
         session = envelope["session"]
         self.sessions.transaction(session, envelope["transaction"])
         self._retire(session)
+        pending = getattr(self.sessions, "pending_kv_reopen", {})
+        resume = pending.get(session)
+        if resume is not None:
+            if resume[1:3] != ("publish", envelope["transaction"]):
+                raise SessionError("Mismatched pending publish")
+            # Recovery fences and aborts an open transaction. Reopen the empty
+            # native session before discarding the candidate, so retry is safe.
+            reset_kv(self.scheduler, session, pending=pending, operation=resume)
         self.sessions.abort(session, envelope["transaction"])
+        if resume is not None:
+            return {**self.sessions.status(session),
+                    "memory_read": self.sessions.memory_read[session],
+                    "native_history_lost": True}
 
     def _status(self, envelope):
         session = envelope["session"]
@@ -686,9 +863,55 @@ class WorkerControl:
                 "swa_tokens": getattr(allocator, "_size_swa", None),
                 "requested_full_tokens": self.scheduler.server_args.max_total_tokens,
             }
-        if session in self.runtime.kv_sessions:
+        if session in getattr(self.sessions, "pending_kv_reopen", {}):
+            result["kv_recovery"] = "reopen_required"
+            result["kv"] = {"inflight": False, "resident": False,
+                            "history_lost": True, "mode": "reopen_required"}
+        elif session in self.runtime.kv_sessions:
             result = {**result, "kv": kv_status(self.scheduler, session)}
         return result
+
+    def _set_config(self, envelope):
+        """Hot-swap tile / query-chunks on this scheduler rank.
+
+        Called via ControlChannel from the HTTP layer so a single running
+        service can sweep experiment arms without restarting.  Only hot-path
+        knobs (prefill_tile, QUERY_CHUNKS flag, chunked_prefill_size) are
+        honoured; startup-only knobs (GC freeze, CUDA graph) reject here.
+        """
+        from sglang.srt.memory.runtime import features
+
+        updated = {}
+        tile = envelope.get("prefill_tile")
+        if tile is not None:
+            tile = int(tile)
+            if tile < 0:
+                raise ValueError("prefill_tile must be >= 0")
+            features.set_runtime("prefill_tile", tile)
+            updated["prefill_tile"] = tile
+        qchunks = envelope.get("query_chunks")
+        if qchunks is not None:
+            features.set_runtime("enabled:QUERY_CHUNKS", 1 if qchunks else 0)
+            updated["query_chunks"] = bool(qchunks)
+        chunk = envelope.get("chunked_prefill_size")
+        if chunk is not None:
+            self.scheduler.chunked_prefill_size = int(chunk)
+            updated["chunked_prefill_size"] = int(chunk)
+        # Re-validate tile/chunk relationship after any change.
+        current_tile = features.prefill_tile()
+        current_chunk = getattr(self.scheduler, "chunked_prefill_size", None)
+        if current_tile and current_chunk and current_chunk < current_tile:
+            if "prefill_tile" in updated:
+                features.runtime_config().pop("prefill_tile", None)
+            raise ValueError(
+                f"chunked_prefill_size={current_chunk} < prefill_tile={current_tile}"
+            )
+        return {
+            "prefill_tile": current_tile,
+            "query_chunks": features.enabled("QUERY_CHUNKS"),
+            "chunked_prefill_size": current_chunk,
+            "updated": updated,
+        }
 
     def _memory_read(self, envelope):
         session = envelope["session"]
@@ -701,7 +924,7 @@ class WorkerControl:
         ):
             raise SessionError("Reading policy requires an idle session")
         if session in self.runtime.kv_sessions:
-            reset_kv(self.scheduler, session)
+            self._reset_native(envelope)
         self.sessions.set_memory_read(session, enabled)
         return {"memory_read": enabled}
 
@@ -712,7 +935,7 @@ class WorkerControl:
         if session not in self.runtime.kv_sessions:
             raise SessionError("Session does not retain native KV")
         self._retire_shadow_requests(session)
-        reset_kv(self.scheduler, session)
+        self._reset_native(envelope)
 
     def _kv_reclaim(self, envelope):
         """Release a session's physical KV without closing or resetting it.
@@ -732,6 +955,7 @@ class WorkerControl:
             raise SessionError("KV reclaim requires an idle session")
         self._retire_shadow_requests(session)
         result = reclaim_kv(self.scheduler, session)
+        self._record_kv_release(session, result.get("released_tokens", 0))
         from sglang.srt.memory.runtime import audit
 
         audit.lifecycle(
@@ -753,7 +977,7 @@ class WorkerControl:
         self.sessions.require_gpu_access(session)
         self._retire(session)
         if session in self.runtime.kv_sessions:
-            reset_kv(self.scheduler, session)
+            self._reset_native(envelope)
         self.sessions.reset(session)
 
     def _close(self, envelope):
@@ -768,10 +992,12 @@ class WorkerControl:
             residency.require_available(session)
         self._retire(session)
         if session in self.runtime.kv_sessions:
-            close_kv(self.scheduler, session)
+            if session not in getattr(self.sessions, "pending_kv_reopen", {}):
+                close_kv(self.scheduler, session)
             # The native close callback may already have removed this entry.
             self.runtime.kv_sessions.discard(session)
         self.sessions.reset(session, close=True)
+
 
     def _snapshot_slot(self, envelope, *, require_transaction):
         session = envelope["session"]

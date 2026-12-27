@@ -2114,6 +2114,95 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _execute_memt_write_warmup(
+    url: str, headers: dict, ssl_verify: bool, timeout: int
+) -> None:
+    """Run one tiny committed transaction before the first tenant can arrive.
+
+    The native warmup covers an ordinary forward, but MemT's first publish also
+    pays a fixed write-path initialization cost. Use the public HTTP contract so
+    begin, buffered commit, publish and lease cleanup all run exactly as they do
+    for a real session. Authenticated multi-tenant deployments are skipped: the
+    warmup must not borrow a real tenant's identity or publish into its ledger.
+    """
+    response = requests.get(
+        url + "/memt/capabilities",
+        headers=headers,
+        timeout=timeout,
+        verify=ssl_verify,
+    )
+    assert response.status_code == 200, response.text
+    capabilities = response.json()
+    if capabilities.get("tenant_auth") != "disabled":
+        logger.info("MemT write warmup skipped while tenant authentication is enabled")
+        return
+
+    session = "warmup-" + uuid.uuid4().hex
+    transaction = uuid.uuid4().hex
+    epoch = capabilities["epoch"]
+    lease = None
+
+    def call(action, **fields):
+        response = requests.post(
+            url + "/memt/control",
+            json={
+                "session": session,
+                "action": action,
+                "lease": lease,
+                "epoch": epoch,
+                **fields,
+            },
+            headers=headers,
+            timeout=timeout,
+            verify=ssl_verify,
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert not result.get("error"), result
+        return result
+
+    call(
+        "create",
+        tenant_id="__memt_warmup__",
+        retain_kv=True,
+        memory_read=True,
+    )
+    lease = call("acquire", ttl=60)["lease"]
+    call("begin", transaction=transaction)
+    rid = f"memt|{session}|commit:6|{uuid.uuid4().hex}"
+    response = requests.post(
+        url + "/generate",
+        json={
+            "rid": rid,
+            "input_ids": [1] * 6,
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": 0,
+                "n": 1,
+                "skip_special_tokens": False,
+                "ignore_eos": False,
+            },
+            "stream": False,
+            "memt_lease": lease,
+            "memt_epoch": epoch,
+            "memt_transaction": transaction,
+        },
+        headers=headers,
+        timeout=timeout,
+        verify=ssl_verify,
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result.get("meta_info", {}).get("id") == rid, result
+    published = call("publish", transaction=transaction)
+    assert published.get("status") == "published", published
+    call("release")
+    lease = None
+    lease = call("acquire", ttl=60)["lease"]
+    call("close")
+    logger.info("MemT write-transaction warmup completed")
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2228,6 +2317,24 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if getattr(server_args, "enable_streaming_session", False):
+                _execute_memt_write_warmup(
+                    url,
+                    headers,
+                    ssl_verify,
+                    warmup_timeout if warmup_timeout > 0 else 600,
+                )
+                from sglang.srt.memory.runtime.features import freeze_gc_after_warmup
+
+                if freeze_gc_after_warmup():
+                    res = requests.post(
+                        url + "/freeze_gc",
+                        headers=headers,
+                        timeout=warmup_timeout if warmup_timeout > 0 else 600,
+                        verify=ssl_verify,
+                    )
+                    assert res.status_code == 200, res.text
+                    logger.info("MemT GC freeze after warmup completed")
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:

@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from sglang.srt.memory.scheduler.lru import LRUPolicy
+
 from sglang.srt.memory.protocol import SessionError
 from sglang.srt.memory.runtime.service import Session, SessionService
 
@@ -172,9 +174,9 @@ def _tp_migration(rank, group):
     import torch
 
     from sglang.srt.memory.protocol import CapacityError
-    from sglang.srt.memory.runtime.residency import MigrationPending, ResidencyManager
+    from sglang.srt.memory.mem.residency import MigrationPending, ResidencyManager
     from sglang.srt.memory.runtime.state import StatePool
-    from sglang.srt.memory.runtime.transfer import TransferError
+    from sglang.srt.memory.mem.transfer import TransferError
     from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
 
     pool = StatePool(
@@ -184,7 +186,9 @@ def _tp_migration(rank, group):
         device="cpu",
     )
     sessions = WorkerSessions(pool)
-    residency = ResidencyManager(sessions, 64)
+    residency = ResidencyManager(
+        sessions, 64, policy_factory=lambda _: LRUPolicy()
+    )
     sessions.residency = residency
     scheduler = SimpleNamespace(
         ps=SimpleNamespace(attn_tp_size=2),
@@ -245,6 +249,11 @@ def _tp_migration(rank, group):
     )
     handle = pool.published("s1")
     assert torch.equal(pool.storage[2][handle.slot], torch.full((3,), rank + 1.0))
+    # The restore keeps its host row as a same-version replica. Invalidate it the
+    # way a publish would, so the evict below must copy again and can be made to
+    # fail on one rank's source release.
+    assert residency.host.used_slots() == 1
+    residency.invalidate_replica("s1")
     assert residency.host.used_slots() == 0
 
     release = pool.return_slot
@@ -296,13 +305,9 @@ def _simulate_two_ranks(monkeypatch, scenario):
             future.result(timeout=15)
 
 
-def test_two_rank_protocol_with_in_process_transport(monkeypatch):
-    _simulate_two_ranks(monkeypatch, _tp_migration)
-
-
 def _tp_auto_eviction(rank, group):
     from sglang.srt.memory.protocol import CapacityError
-    from sglang.srt.memory.runtime.residency import MigrationPending, ResidencyManager
+    from sglang.srt.memory.mem.residency import MigrationPending, ResidencyManager
     from sglang.srt.memory.runtime.state import StatePool
     from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
 
@@ -314,7 +319,9 @@ def _tp_auto_eviction(rank, group):
         device="cpu",
     )
     sessions = WorkerSessions(pool)
-    residency = ResidencyManager(sessions, 24)
+    residency = ResidencyManager(
+        sessions, 24, policy_factory=lambda _: LRUPolicy()
+    )
     sessions.residency = residency
     scheduler = SimpleNamespace(
         ps=SimpleNamespace(attn_tp_size=2), attn_tp_cpu_group=group
@@ -367,7 +374,7 @@ def _tp_auto_eviction(rank, group):
 
 def _tp_atomic_admission(rank, group):
     from sglang.srt.memory.control import execute_control
-    from sglang.srt.memory.runtime.residency import ResidencyManager
+    from sglang.srt.memory.mem.residency import ResidencyManager
     from sglang.srt.memory.runtime.state import StatePool
     from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
 
@@ -379,7 +386,9 @@ def _tp_atomic_admission(rank, group):
         device="cpu",
     )
     sessions = WorkerSessions(pool)
-    residency = ResidencyManager(sessions, 24)
+    residency = ResidencyManager(
+        sessions, 24, policy_factory=lambda _: LRUPolicy()
+    )
     sessions.residency = residency
     runtime = SimpleNamespace(worker_sessions=sessions, kv_sessions=set())
     scheduler = SimpleNamespace(

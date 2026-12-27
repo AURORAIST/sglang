@@ -20,6 +20,8 @@ the worker process exits.
 
 import atexit
 import json
+import os
+import time
 
 MAX_BUCKETS = 256
 _OVERFLOW = "overflow"
@@ -27,6 +29,7 @@ _OVERFLOW = "overflow"
 _fallback_reasons = frozenset(
     {
         "memt_query_veto",
+        "memt_write_veto",
         "over_max_gear",
         "below_padding_factor",
         "native_veto_other",
@@ -36,6 +39,9 @@ _fallback_reasons = frozenset(
 _phases = {name: {} for name in ("prefill", "decode")}
 _overflow = {name: 0 for name in ("prefill", "decode")}
 _enabled = False
+# Seconds between two counter lines; 0 disables live emission.
+_interval = float(os.environ.get("MEMT_GRAPH_STATS_INTERVAL", "60") or 0)
+_last_emit = 0.0
 
 
 def record(*, phase, key, gear, admitted, reasons=()):
@@ -61,10 +67,33 @@ def record(*, phase, key, gear, admitted, reasons=()):
         value["admitted"] += 1
         if gear is not None:
             value["gear"] = gear
+    else:
+        value["fallback"] += 1
+        for reason in reasons or ("native_veto_other",):
+            value["reasons"][reason] = value["reasons"].get(reason, 0) + 1
+    _maybe_emit()
+
+
+def _maybe_emit():
+    """Print the counters at most once per interval, so a live run is readable.
+
+    A shutdown-only summary is not enough here: this deployment's SIGTERM path
+    ends the scheduler subprocess with the signal, which skips atexit, so the
+    counters of a stopped server are lost. Emission is rate limited and counts
+    are cumulative, so nothing is missed between two lines.
+    """
+    global _last_emit
+    if _interval <= 0:
         return
-    value["fallback"] += 1
-    for reason in reasons or ("native_veto_other",):
-        value["reasons"][reason] = value["reasons"].get(reason, 0) + 1
+    now = time.monotonic()
+    if now - _last_emit < _interval:
+        return
+    _last_emit = now
+    try:
+        summarize(model=None, rank=_worker_rank, emit=_emit_line)
+    except Exception:
+        # Reporting must never change an admission decision or a step.
+        pass
 
 
 def snapshot():
@@ -110,12 +139,30 @@ def summarize(*, model, rank, emit):
         )
 
 
-def install_exit_summary(*, model, rank, emit):
+def _worker_rank():
+    """Rank label resolved at exit time; parallel state need not exist earlier."""
+    try:
+        from sglang.srt.distributed import get_tp_group
+
+        return int(get_tp_group().rank_in_group)
+    except Exception:
+        return -1
+
+
+def _emit_line(event):
+    from sglang.srt.utils import logger
+
+    logger.info("%s", dumps(event))
+
+
+def install_exit_summary(*, model=None, rank=_worker_rank, emit=_emit_line):
     """Print the counters once when this worker process exits.
 
-    The normal shutdown path returns from run_scheduler_process, so atexit
-    runs. A SIGKILLed worker skips it; counters from a wedged rank are not
-    worth preserving, so no stronger mechanism is used.
+    Installed from the graph guards, which run inside every rank's process, so
+    the counters of a deployment are visible without a read path back from the
+    HTTP process. The normal shutdown path returns from run_scheduler_process,
+    so atexit runs. A SIGKILLed worker skips it; counters from a wedged rank are
+    not worth preserving, so no stronger mechanism is used.
     """
     global _enabled
     if _enabled:

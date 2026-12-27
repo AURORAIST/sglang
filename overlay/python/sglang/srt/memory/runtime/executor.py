@@ -6,7 +6,7 @@ import torch
 
 from sglang.srt.debug import probe
 from sglang.srt.memory.protocol import SessionError
-from sglang.srt.memory.runtime.features import enabled
+from sglang.srt.memory.runtime.features import commit_read_pinned, enabled
 from sglang.srt.memory.runtime.plan import StepPlan
 from sglang.srt.memory.runtime.prepared import prepare_group
 from sglang.srt.memory.runtime.state import StatePool
@@ -28,6 +28,7 @@ class MemoryRuntime:
         self.metadata_cache = enabled("METADATA_CACHE")
         self.slot_read = enabled("SLOT_READ")
         self.padded_decode_query = enabled("PADDED_DECODE_QUERY")
+        self.commit_read_pinned = commit_read_pinned()
         self._prepared_groups = {}
 
     def begin(self, forward_batch) -> StepPlan:
@@ -43,7 +44,7 @@ class MemoryRuntime:
             )
             for rid in (forward_batch.rids or [])
         ]
-        plan = StepPlan.from_batch(batch)
+        plan = StepPlan.from_batch(batch, self._commit_prefixes(batch))
         probe.emit_memory_state(
             plan=plan,
             pool=self.pool,
@@ -51,6 +52,16 @@ class MemoryRuntime:
         )
         self.plan = plan
         return plan
+
+    def _commit_prefixes(self, batch) -> dict:
+        """Carried prefix per commit segment, as admission negotiated it."""
+        prefixes = {}
+        for rid in batch.rids or ():
+            record = self.worker_sessions.requests.get(rid)
+            carried = getattr(record, "carried", 0) if record is not None else 0
+            if carried:
+                prefixes[rid] = carried
+        return prefixes
 
     @torch.no_grad()
     def run_layer(
@@ -102,6 +113,7 @@ class MemoryRuntime:
                     commit=commit,
                     slot_read=self.slot_read,
                     contiguous_reads=not baseline_layout,
+                    pinned_reads=self.commit_read_pinned,
                 )
                 if self.metadata_cache:
                     self._prepared_groups[key] = group
@@ -132,13 +144,37 @@ class MemoryRuntime:
                         [self.pool.storage[layer][slot] for slot in group.slot_ids]
                     )
                 )
+                # Commit segments read the transaction-start snapshot and only
+                # advance their own write state, matching one uninterrupted pass.
+                read_states = states
+                if (
+                    commit
+                    and self.commit_read_pinned
+                    and group.read_slot_ids is not None
+                ):
+                    read_states = torch.cat(
+                        [
+                            self.pool.storage[layer][slot]
+                            for slot in group.read_slot_ids
+                        ]
+                    )
                 residual, final = compute.packed(
                     rows,
-                    states,
+                    read_states,
                     lengths=list(group.lengths) if baseline_layout else group.lengths,
                     commit=commit,
                     write_states=states,
                 )
+                if commit:
+                    probe.emit_commit_tensors(
+                        layer=layer,
+                        rids=[s.request.rid for s in self.plan.samples if s.request.operation == "commit"],
+                        hidden=rows,
+                        lengths=group.lengths,
+                        read_states=read_states,
+                        write_states=states,
+                        final=final,
+                    )
             if (
                 residual.shape != (group.token_count, output.shape[1])
                 or residual.dtype != output.dtype

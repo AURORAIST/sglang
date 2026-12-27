@@ -1,0 +1,76 @@
+# 租户层唯一配置（草案）。
+#
+# 现在是草案：运行时的权威仍是 memledger_lab/params.py。
+# tenants.py loader 落地后，本文件成为权威，params.py 只保留"读 yaml + 默认值"。
+# 字段与 params.py 的对应关系写在各段注释里，方便逐一对照迁移。
+version: 1
+draft: true
+
+# 每个流量分组的属性。对应 params.py: SESSIONS / WEIGHTS / GROUP_SESSIONS_PER_DAY
+# 以及 REPLAY_DEFAULTS 里的 <group>_ms。
+groups:
+  quiet:
+    weight: 1.0            # params.py: WEIGHTS.get(group, 1.0)
+    sessions: 1            # params.py: SESSIONS["quiet"]
+    sessions_per_day: 16   # params.py: GROUP_SESSIONS_PER_DAY["quiet"]
+    interval_ms: 3000      # params.py: REPLAY_DEFAULTS quiet_ms
+  medium:
+    weight: 1.0
+    sessions: 1
+    sessions_per_day: 24
+    interval_ms: 900
+  heavy:
+    weight: 3.0
+    sessions: 3
+    sessions_per_day: 32
+    interval_ms: 350
+  deferred:
+    weight: 1.0
+    sessions: 1
+    sessions_per_day: 8
+    interval_ms: 900
+
+# SLO 阈值。草案值仅占位：真正的阈值由 report.py 的 slo_profile 决定，
+# 迁移时要么把 slo_profile 也搬进来，要么在这里引用它的名字。
+slo:
+  profile: default
+  ttft_target_ms: 120
+  gap_target_ms: null
+
+# 报告侧干扰指标要比较的两组：低频组与高频组。
+# 省略这一段时按 sessions_per_day 最少/最多自动取（同值按 lanes 顺序），
+# 这样新增 profile 不会把同一组对比自己。
+interference:
+  low: quiet
+  high: heavy
+
+# 每个实验布局（profile）。对应 params.py: LANES / SAMPLES_PER_WAVE / PROFILE_SESSIONS。
+# lanes 下的整数值是"该分组的租户数"，不是会话数。
+profiles:
+  small:
+    lanes: {quiet: 2, medium: 1, heavy: 1, deferred: 1}
+    samples_per_wave: 6
+  main:
+    lanes: {quiet: 12, medium: 0, heavy: 8, deferred: 4}
+    samples_per_wave: 40
+  multi40:
+    # 四十租户、每租户一会话：并发等于租户数，分组只代表频率。
+    # 三组：quiet 12 / medium 12 / heavy 16（轻/中/重）。
+    lanes: {quiet: 12, medium: 12, heavy: 16, deferred: 0}
+    samples_per_wave: 40
+    sessions: {heavy: 1}
+  contend:
+    # 驻留之争：八个租户、每租户一会话，GPU 槽位是唯一稀缺资源。
+    lanes: {quiet: 4, medium: 0, heavy: 4, deferred: 0}
+    samples_per_wave: 8
+    sessions: {heavy: 1}
+  tiers:
+    # 三档频率：语料与 token 预算相同，只有 query 间隔不同。
+    lanes: {quiet: 8, medium: 8, heavy: 8, deferred: 0}
+    samples_per_wave: 40
+  mixed_freq:
+    # 低/高频混合：24 个低频租户（长 idle 保留记忆，验证 Host 分层收益）
+    # + 8 个高频租户（快速多轮，争抢 GPU 驻留槽）。
+    lanes: {quiet: 24, medium: 0, heavy: 8, deferred: 0}
+    samples_per_wave: 32
+    sessions: {heavy: 1}

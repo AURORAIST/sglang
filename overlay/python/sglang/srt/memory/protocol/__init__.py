@@ -1,5 +1,6 @@
 """Public MemT wire protocol shared by the client and server."""
 
+from .identity import prefix_fingerprint
 from .constants import (
     DEFAULT_LEASE_SECONDS,
     HTTP_PROTOCOL,
@@ -26,6 +27,7 @@ from .session import (
 )
 
 __all__ = [
+    "prefix_fingerprint",
     "DEFAULT_LEASE_SECONDS",
     "HTTP_PROTOCOL",
     "MAX_IDENTIFIER_LENGTH",

@@ -71,10 +71,7 @@ class StatePool:
             raise ValueError("Invalid MemT GPU Published slot limit")
         # One published slot per session and one candidate slot per transaction.
         count = self.max_published + self.max_commits
-        self.storage = {
-            layer: torch.zeros((count, *shape), dtype=torch.float32, device=device)
-            for layer, shape in layer_shapes.items()
-        }
+        self.storage = self._make_storage(count, layer_shapes, device)
         self.sessions: dict[str, int] = {}
         self.layer_shapes = {
             layer: tuple(shape) for layer, shape in layer_shapes.items()
@@ -84,6 +81,16 @@ class StatePool:
         self._allocated: dict[int, SlotHandle] = {}
         self._leases: dict[SlotHandle, int] = {}
         self._free = list(reversed(range(count)))
+
+    def _make_storage(self, count, shapes, device):
+        return {
+            layer: torch.zeros((count, *shape), dtype=torch.float32, device=device)
+            for layer, shape in shapes.items()
+        }
+
+    def copy_slot(self, source, destination):
+        for tensor in self.storage.values():
+            tensor[destination].copy_(tensor[source])
 
     @property
     def nbytes(self) -> int:
@@ -217,8 +224,7 @@ class StatePool:
         handle = self.allocate(session, "published")
         try:
             if source_handle is not None:
-                for tensor in self.storage.values():
-                    tensor[handle.slot].copy_(tensor[source_handle.slot])
+                self.copy_slot(source_handle.slot, handle.slot)
         except BaseException:
             self.return_slot(handle)
             raise

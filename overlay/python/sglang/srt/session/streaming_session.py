@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import logging
 from dataclasses import dataclass, field
 from itertools import chain
@@ -21,6 +20,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.memory.protocol import prefix_fingerprint as _fingerprint
+from sglang.srt.memory.runtime.features import commit_continuation
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -50,6 +51,19 @@ def _detach_native_state(req: Req) -> None:
     req.mamba_next_track_idx = None
     req.mamba_last_track_seqlen = None
     req.mamba_branching_seqlen = None
+
+
+def commit_session(req) -> Optional[str]:
+    """The session of a commit segment, or None for every other request."""
+    from sglang.srt.memory.protocol import MemoryRequest, is_memt_rid
+
+    if not is_memt_rid(req.rid):
+        return None
+    try:
+        request = MemoryRequest.from_rid(req.rid)
+    except ValueError:
+        return None
+    return request.session if request.operation == "commit" else None
 
 
 @dataclass
@@ -161,12 +175,12 @@ def prefix_fingerprint(token_ids) -> dict:
     joined by commas, truncated to 16 hex characters. Comparing it with the
     head of the next request is the only honest reuse signal, because a
     streaming slot never compares token ids itself.
+
+    The definition lives in :mod:`sglang.srt.memory.protocol` so the memory
+    layer can price and audit a warm-up without importing this cache; it is
+    re-exported here for the callers that already look for it in this module.
     """
-    ids = tuple(token_ids or ())
-    if not ids:
-        return {"prefix_tokens": 0, "prefix_hash": None}
-    digest = hashlib.sha256(",".join(str(i) for i in ids).encode()).hexdigest()
-    return {"prefix_tokens": len(ids), "prefix_hash": digest[:16]}
+    return _fingerprint(token_ids)
 
 
 class StreamingSession(BasePrefixCache):
@@ -194,6 +208,11 @@ class StreamingSession(BasePrefixCache):
         self.shadow_slots: Dict[str, SessionSlot] = {}
         self.shadow_versions: Dict[str, int] = {}
         self.shadow_prefixes: Dict[str, tuple[int, ...]] = {}
+        # A commit delivered in several segments keeps the native state its last
+        # finished segment ended with, so the next segment extends that state
+        # instead of prefilling the payload from zero. Separate from ``slots``:
+        # a commit candidate is not the conversation's KV.
+        self.commit_slots: Dict[str, SessionSlot] = {}
         # Set by SessionMemory: a promoted shadow only counts as reused once a
         # request actually reads the rows, not when the publish installs them.
         self.on_slot_restored = None
@@ -297,7 +316,11 @@ class StreamingSession(BasePrefixCache):
         return any(s.is_holding_kv for s in self._held_slots())
 
     def _held_slots(self):
-        return chain(self.slots.values(), self.shadow_slots.values())
+        return chain(
+            self.slots.values(),
+            self.shadow_slots.values(),
+            self.commit_slots.values(),
+        )
 
     # -- Try-handle entries for composition (see class docstring) --
 
@@ -379,6 +402,44 @@ class StreamingSession(BasePrefixCache):
             return None
         return slot
 
+    def commit_slot(self, session_id: str) -> Optional[SessionSlot]:
+        """The native state the last finished commit segment ended with."""
+        return self.commit_slots.get(session_id)
+
+    def discard_commit_slot(self, session_id: str) -> bool:
+        """Return a commit segment's rows without touching the session's KV."""
+        slot = self.commit_slots.pop(session_id, None)
+        if slot is None:
+            return False
+        self._release_slot(slot)
+        return True
+
+    def find_commit_slot(self, req: Req) -> Optional[SessionSlot]:
+        """The slot a commit segment continues, or None.
+
+        Each segment is a separate native request, so its predecessor's rows and
+        recurrent state are no longer owned by any request. They are kept here
+        instead of being released, which is what turns the segment into an
+        ordinary prefix extension. The carried tokens are the identity: rows
+        built from a different payload must not be continued.
+        """
+        session_id = commit_session(req)
+        if session_id is None or not commit_continuation():
+            return None
+        slot = self.commit_slots.get(session_id)
+        if slot is None or slot.kv is None:
+            return None
+        prefix = slot.prefix_token_ids
+        if prefix is None or tuple(req.origin_input_ids[: len(prefix)]) != prefix:
+            logger.warning(
+                "Commit continuation dropped for %s: the request does not carry the "
+                "prefix the previous segment ended with",
+                session_id,
+            )
+            self.discard_commit_slot(session_id)
+            return None
+        return slot
+
     # -- BasePrefixCache abstract methods --
 
     def reset(self):
@@ -386,6 +447,7 @@ class StreamingSession(BasePrefixCache):
         self.shadow_slots.clear()
         self.shadow_versions.clear()
         self.shadow_prefixes.clear()
+        self.commit_slots.clear()
         self.inner.reset()
 
     # -- Streaming entries: contract with embedded composers (e.g.
@@ -399,11 +461,16 @@ class StreamingSession(BasePrefixCache):
         req = params.req
         if req is None:
             return None
-        slot = self.find_active_slot(req)
+        commit = commit_session(req)
+        slot = (
+            self.find_commit_slot(req)
+            if commit is not None
+            else self.find_active_slot(req)
+        )
         if slot is None:
             return None
 
-        if probe.should_bypass_shadow_restore(
+        if commit is None and probe.should_bypass_shadow_restore(
             req.session.session_id, slot.prefix_token_ids
         ):
             probe.event(
@@ -421,14 +488,18 @@ class StreamingSession(BasePrefixCache):
             self.discard_slot(req.session.session_id)
             return None
 
-        avoided_full_prefill = req.session.committed_origin_len is None
+        avoided_full_prefill = (
+            req.session is not None and req.session.committed_origin_len is None
+        )
         slot.restore_to_req(req)
         if probe.enabled():
             probe.event(
                 "streaming_session.py:try_match_prefix",
                 "[DEBUG] native state restored",
                 {
-                    "session": req.session.session_id,
+                    "session": (
+                        commit if req.session is None else req.session.session_id
+                    ),
                     "rid": req.rid,
                     "slot_id": id(slot),
                     "req_kv_committed_len": req.kv_committed_len,
@@ -440,7 +511,7 @@ class StreamingSession(BasePrefixCache):
                 hypothesis="D",
                 run_id="pre-fix",
             )
-        if self.on_slot_restored is not None:
+        if commit is None and self.on_slot_restored is not None:
             # The rows are consumed here, so this is the only honest reuse
             # signal; counting the publish instead would count wasted warm-ups.
             self.on_slot_restored(
@@ -538,6 +609,63 @@ class StreamingSession(BasePrefixCache):
             slot.kv_committed_len,
         )
 
+    def _cache_commit_req(self, req: Req, **kwargs) -> None:
+        """Take ownership of one finished commit segment's native rows.
+
+        The next segment of the same payload needs exactly this state: the KV rows
+        and the recurrent (mamba) state at the segment boundary. Retaining them is
+        what makes n segments extend one prefix instead of each prefilling from
+        zero. The rows never enter the shared tree: they belong to an unpublished
+        candidate, like a shadow warm-up.
+        """
+        from sglang.srt.managers.schedule_batch import FINISH_ABORT
+        from sglang.srt.memory.protocol import MemoryRequest
+
+        session_id = MemoryRequest.from_rid(req.rid).session
+        slot = self.commit_slots.pop(session_id, None)
+        if req.kv is None or req.req_pool_idx is None:
+            # The segment never allocated, so it hands over no state of its own;
+            # the rows the previous segment left go back with it.
+            if slot is not None:
+                self._release_slot(slot)
+            self.inner.cache_finished_req(req, is_insert=False, **kwargs)
+            return
+
+        reason = req.finished_reason or req.to_finish
+        if isinstance(reason, FINISH_ABORT) or not req.finished():
+            # Nothing continues from a failed segment. A request that adopted the
+            # previous rows returns them itself, so the popped slot must not free
+            # them again.
+            if slot is not None and slot.req_pool_idx != req.req_pool_idx:
+                self._release_slot(slot)
+            scratch = SessionSlot()
+            scratch.save_from_req(req, is_first=True)
+            self._release_slot(scratch)
+            return
+
+        if slot is not None and slot.req_pool_idx != req.req_pool_idx:
+            # This segment did not extend the previous rows, so nothing can read
+            # them any more.
+            self._release_slot(slot)
+            slot = None
+        is_first = slot is None
+        if is_first:
+            slot = SessionSlot(
+                memory_version=self.memory_versions.get(session_id, 0)
+            )
+        # Everything the payload has carried so far, including this segment; the
+        # dummy token of a prefill-only request was never prefilled, so neither
+        # the committed length nor the identity includes it.
+        committed = min(
+            len(req.origin_input_ids), req.kv_committed_len, req.kv.kv_allocated_len
+        )
+        slot.save_from_req(req, is_first=is_first)
+        slot.memory_version = self.memory_versions.get(session_id, slot.memory_version)
+        slot.kv_committed_len = committed
+        slot.prefix_token_ids = tuple(req.origin_input_ids)[:committed]
+        self.commit_slots[session_id] = slot
+        logger.info("Commit segment retained: %s tokens=%d", session_id, committed)
+
     def try_cache_finished_req(
         self, req: Req, is_insert: bool = True, **kwargs
     ) -> bool:
@@ -547,6 +675,9 @@ class StreamingSession(BasePrefixCache):
 
         if is_shadow_rid(req.rid):
             self._cache_shadow_req(req, **kwargs)
+            return True
+        if commit_continuation() and commit_session(req) is not None:
+            self._cache_commit_req(req, **kwargs)
             return True
         session = req.session
         if session is None or not session.streaming:

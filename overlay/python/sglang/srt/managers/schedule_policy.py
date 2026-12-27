@@ -1166,6 +1166,13 @@ class PrefillAdder:
                     mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
                 )
             else:
+                # A request's own bound can ask for a split even after the step
+                # budget is spent, but the scheduler holds exactly one chunked
+                # request: a second one here either overwrites the first and
+                # strands its remaining tokens, or trips the caller's
+                # `assert self.chunked_req is None`. Queue it for its own step.
+                if has_chunked_req or self.new_chunked_req is not None:
+                    return AddReqResult.OTHER
                 # Make sure at least one page is available
                 trunc_len = chunk_tokens_limit // self.page_size * self.page_size
 

@@ -19,13 +19,25 @@ def install_atomic_commit_guard():
             request = MemoryRequest.from_rid(req.rid)
             if request.operation == "commit":
                 commit = request
-                if (
-                    len(req.prefix_indices)
-                    or len(req.full_untruncated_fill_ids) != commit.length
-                ):
+                # A segment of a multi-segment payload carries the tokens the
+                # earlier segments wrote, so its matched prefix is exactly the
+                # part of its input the RID does not bill.
+                carried = len(req.full_untruncated_fill_ids) - commit.length
+                if carried < 0 or len(req.prefix_indices) != carried:
                     raise ValueError(
                         "Atomic commit must begin at zero and carry its complete input"
                     )
+                own_limit = getattr(req, "chunk_tokens_limit", None)
+                if own_limit:
+                    result = original(self, req, *args, **kwargs)
+                    if (
+                        any(r is req for r in self.can_run_list)
+                        and req.extend_range.length > own_limit
+                    ):
+                        raise RuntimeError(
+                            "Scheduler split a commit slice past its own tile"
+                        )
+                    return result
                 required = self.ceil_paged_tokens(commit.length)
                 if (
                     self.rem_chunk_tokens is not None

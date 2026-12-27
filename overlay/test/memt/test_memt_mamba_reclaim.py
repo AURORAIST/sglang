@@ -23,6 +23,8 @@ def usage(state: dict) -> dict:
         "kv_in_use": state["kv"]["in_use"],
         "gpu_slots": state["memt_slots"]["gpu_used"],
         "mamba_available": state.get("mamba", {}).get("available"),
+        "mamba_session_slots": state.get("mamba", {}).get("session_slots"),
+        "mamba_req_slots": state.get("mamba", {}).get("req_slots"),
     }
 
 
@@ -82,6 +84,10 @@ def test_t4_aborted_commits_do_not_accumulate_state(
             list(codec.prompt([{"role": "user", "content": QUERY}])),
             max_new_tokens=4,
         )
+        state = wait_for(server, baseline)
+        assert_conserved(state)
+        assert usage(state) == baseline, f"cycle {cycle} query leaked a slot"
+        print(f"T4 cycle {cycle} evidence:", usage(state))
 
 
 def test_t7_two_sessions_never_share_state(client, codec, kv_session):
@@ -91,6 +97,7 @@ def test_t7_two_sessions_never_share_state(client, codec, kv_session):
     try:
         transaction_a = publish_turn(client, codec, kv_session, TURN_A, "Noted.")
         transaction_b = publish_turn(client, codec, other, TURN_B, "Noted.")
+        assert transaction_a != transaction_b
 
         state_a, state_b = status(client, kv_session), status(client, other)
         assert state_a["transaction"] == transaction_a
@@ -99,11 +106,21 @@ def test_t7_two_sessions_never_share_state(client, codec, kv_session):
 
         row_a = client.query(kv_session, question, max_new_tokens=8)["memt_kv"]
         row_b = client.query(other, question, max_new_tokens=8)["memt_kv"]
+        assert row_a["resident"] is True and row_b["resident"] is True
         assert row_a["req_pool_idx"] != row_b["req_pool_idx"], (
             "two sessions must not share a request pool row"
         )
 
-        assert status(client, kv_session)["transaction"] == transaction_a
-        assert status(client, other)["transaction"] == transaction_b
+        final_a, final_b = status(client, kv_session), status(client, other)
+        assert final_a["transaction"] == transaction_a
+        assert final_b["transaction"] == transaction_b
+        print(
+            "T7 evidence:",
+            {
+                "distinct_transactions": transaction_a != transaction_b,
+                "session_a": {"kv": row_a, "version": final_a["published_version"]},
+                "session_b": {"kv": row_b, "version": final_b["published_version"]},
+            },
+        )
     finally:
         close_session(client, other)

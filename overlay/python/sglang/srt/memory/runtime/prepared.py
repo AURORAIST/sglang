@@ -13,9 +13,19 @@ class PreparedGroup:
     span: tuple[int, int] | None
     slots: torch.Tensor | None
     token_count: int
+    read_slot_ids: tuple[int, ...] | None = None
 
 
-def prepare_group(plan, sessions, device, *, commit, slot_read, contiguous_reads=True):
+def prepare_group(
+    plan,
+    sessions,
+    device,
+    *,
+    commit,
+    slot_read,
+    contiguous_reads=True,
+    pinned_reads=False,
+):
     samples = tuple(
         sample
         for sample in plan.samples
@@ -25,6 +35,20 @@ def prepare_group(plan, sessions, device, *, commit, slot_read, contiguous_reads
     if not samples:
         return None
     slot_ids = tuple(sessions.requests[sample.request.rid].slot for sample in samples)
+    # A commit that arrives in several segments must read against the state the
+    # transaction started with, not against the previous segment's write state.
+    read_slot_ids = None
+    if commit and pinned_reads:
+        published = tuple(
+            (
+                handle.slot
+                if (handle := sessions.pool.published(sample.request.session))
+                is not None
+                else sessions.requests[sample.request.rid].slot
+            )
+            for sample in samples
+        )
+        read_slot_ids = published
     lengths = tuple(sample.stop - sample.start for sample in samples)
     contiguous = (
         contiguous_reads
@@ -47,4 +71,4 @@ def prepare_group(plan, sessions, device, *, commit, slot_read, contiguous_reads
         if commit or slot_read
         else None
     )
-    return PreparedGroup(slot_ids, lengths, indices, span, slots, sum(lengths))
+    return PreparedGroup(slot_ids, lengths, indices, span, slots, sum(lengths), read_slot_ids)

@@ -46,12 +46,23 @@ def test_t1_query_turns_inherit_kv_and_memory(client, codec, kv_session):
     second = client.query(kv_session, continuation, max_new_tokens=8)
     # The second turn reuses the acknowledged prefix: its KV is what the first
     # turn left behind, not a recomputation from scratch.
+    assert second["memt_kv"]["resident"] is True
     assert second["memt_kv"]["cached_tokens"] > first["memt_kv"]["cached_tokens"]
-    assert status(client, kv_session)["has_memory"] is True
+    final = status(client, kv_session)
+    assert final["has_memory"] is True
+    print(
+        "T1 evidence:",
+        {
+            "first_kv": first["memt_kv"],
+            "second_kv": second["memt_kv"],
+            "published_version": final["published_version"],
+        },
+    )
 
 
 def test_t6_close_and_ttl_release_everything(server, client, codec):
     """T6: an explicit close and a native TTL reap both release the session."""
+    baseline = audit(server)
     session_id = open_session(client, retain_kv=True)
     publish_turn(client, codec, session_id, TURN, "Noted.")
     client.query(
@@ -71,8 +82,20 @@ def test_t6_close_and_ttl_release_everything(server, client, codec):
     assert session_id not in released["sessions"]["published"]
     # Every slot the closed session held went back to the allocator.
     assert released["kv"]["in_use"] <= held["kv"]["in_use"]
-    if "mamba" in released and "mamba" in held:
-        assert released["mamba"]["available"] >= held["mamba"]["available"]
+    assert released["mamba"]["available"] == baseline["mamba"]["available"]
+    assert released["mamba"]["in_use"] == (
+        released["mamba"]["session_slots"] + released["mamba"]["req_slots"]
+    )
+    print(
+        "T6 close evidence:",
+        {
+            "baseline_mamba": baseline["mamba"],
+            "held_mamba": held["mamba"],
+            "released_mamba": released["mamba"],
+            "held_kv_in_use": held["kv"]["in_use"],
+            "released_kv_in_use": released["kv"]["in_use"],
+        },
+    )
 
     with pytest.raises(Exception):
         # Gone, not idle: MemT no longer knows the session.
@@ -100,6 +123,11 @@ def test_t6_close_and_ttl_release_everything(server, client, codec):
 
     reaped_audit = audit(server)
     assert reaped not in reaped_audit["sessions"]["published"]
+    assert reaped_audit["mamba"]["available"] == baseline["mamba"]["available"]
+    assert reaped_audit["mamba"]["in_use"] == (
+        reaped_audit["mamba"]["session_slots"] + reaped_audit["mamba"]["req_slots"]
+    )
+    print("T6 TTL evidence:", {"mamba": reaped_audit["mamba"], "reaped": True})
     with pytest.raises(Exception):
         # The native session is gone too, so it cannot be resumed.
         status(client, reaped)

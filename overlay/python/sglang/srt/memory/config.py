@@ -103,10 +103,18 @@ def apply_server_defaults(server_args: Any) -> bool:
             "cover requests handed to another rank"
         )
     if getattr(server_args, "chunked_prefill_size", -1) not in (-1, None):
-        logger.warning(
-            "Matrix memory commits are one complete prefill; chunked prefill is disabled"
-        )
-        server_args.chunked_prefill_size = -1
+        from sglang.srt.memory.runtime.features import enabled
+
+        if enabled("QUERY_CHUNKS"):
+            logger.info(
+                "Query chunked prefill enabled with budget %s",
+                server_args.chunked_prefill_size,
+            )
+        else:
+            logger.warning(
+                "Matrix memory commits are one complete prefill; chunked prefill is disabled"
+            )
+            server_args.chunked_prefill_size = -1
     if not getattr(server_args, "enable_streaming_session", False):
         logger.warning(
             "Matrix memory without --enable-streaming-session: no KV is retained, so "

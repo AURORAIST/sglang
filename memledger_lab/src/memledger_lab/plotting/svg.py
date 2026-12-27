@@ -9,6 +9,7 @@ figure can be committed next to the JSON it came from.
 from __future__ import annotations
 
 import math
+from html import escape
 
 WIDTH = 720
 HEIGHT = 420
@@ -91,7 +92,7 @@ def line_chart(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" font-family="Helvetica,Arial,sans-serif">',
         f'<rect width="{width}" height="{height}" fill="#ffffff"/>',
-        f'<text x="{MARGIN["left"]}" y="22" font-size="15" fill="#111827">{title}</text>',
+        f'<text x="{MARGIN["left"]}" y="22" font-size="15" fill="#111827">{escape(title)}</text>',
     ]
     for tick in y_ticks:
         y = MARGIN["top"] + plot_h - (tick - y_low) / y_span * plot_h
@@ -108,7 +109,7 @@ def line_chart(
         x = x_at(tick)
         parts.append(
             f'<text x="{x:.1f}" y="{MARGIN["top"] + plot_h + 18}" font-size="11" '
-            f'fill="#374151" text-anchor="middle">{tick:.0f}</text>'
+            f'fill="#374151" text-anchor="middle">{tick:.3g}</text>'
         )
     if threshold is not None:
         y = y_at(threshold)
@@ -124,6 +125,12 @@ def line_chart(
         parts.append(
             f'<polyline fill="none" stroke="{colour}" stroke-width="2" points="{points}"/>'
         )
+        for x, y in item["points"]:
+            if y > 0 or not log_y:
+                parts.append(
+                    f'<circle cx="{x_at(x):.1f}" cy="{y_at(y):.1f}" r="3" '
+                    f'fill="{colour}"/>'
+                )
         legend_y = MARGIN["top"] + 14 + index * 20
         parts.append(
             f'<line x1="{MARGIN["left"] + plot_w + 14}" y1="{legend_y}" '
@@ -132,7 +139,7 @@ def line_chart(
         )
         parts.append(
             f'<text x="{MARGIN["left"] + plot_w + 40}" y="{legend_y + 4}" font-size="11" '
-            f'fill="#111827">{item["name"]}</text>'
+            f'fill="#111827">{escape(item["name"])}</text>'
         )
     parts.append(
         f'<line x1="{MARGIN["left"]}" y1="{MARGIN["top"] + plot_h}" '
@@ -144,12 +151,12 @@ def line_chart(
     )
     parts.append(
         f'<text x="{MARGIN["left"] + plot_w / 2}" y="{height - 12}" font-size="12" '
-        f'fill="#111827" text-anchor="middle">{x_label}</text>'
+        f'fill="#111827" text-anchor="middle">{escape(x_label)}</text>'
     )
     parts.append(
         f'<text x="16" y="{MARGIN["top"] + plot_h / 2}" font-size="12" fill="#111827" '
         f'transform="rotate(-90 16 {MARGIN["top"] + plot_h / 2})" '
-        f'text-anchor="middle">{y_label}</text>'
+        f'text-anchor="middle">{escape(y_label)}</text>'
     )
     parts.append("</svg>")
     with open(path, "w", encoding="utf8") as handle:

@@ -5,6 +5,7 @@ from dataclasses import fields, replace
 from functools import wraps
 
 from . import graph_stats
+from .features import enabled
 
 
 def _graph_key_value(runner, batch):
@@ -119,6 +120,7 @@ def install_decode_query_guard():
     original_can_run = DecodeCudaGraphRunner.can_run_graph
     if getattr(original_can_run, "_memt_query_guard", False):
         return
+    graph_stats.install_exit_summary()
     original_execute = DecodeCudaGraphRunner.execute
     original_capture = DecodeCudaGraphRunner.capture_one_shape
     install_logits_output_bridge()
@@ -229,6 +231,18 @@ def install_dp_query_consensus():
     ModelRunner.forward = forward
 
 
+def write_prefill_allowed(phase):
+    """Whether a write request may replay a prefill graph.
+
+    Off by default. A commit's state is what every later query trusts, so
+    admitting it to a captured forward is a correctness claim about the write
+    path, not a scheduling preference: it is opted in only for a deployment
+    whose exported state has been compared against the eager write, and only
+    for prefill (a write never decodes).
+    """
+    return phase == "prefill" and enabled("COMMIT_PREFILL_GRAPH")
+
+
 def query_graph_allowed(runtime, batch, phase):
     """A world vote can veto a local query, never turn a local write into one."""
     if not getattr(batch, "_memt_graph_allowed", True):
@@ -248,10 +262,21 @@ def query_graph_allowed(runtime, batch, phase):
     )
     if not mode_ok:
         return False
-    records = (runtime.worker_sessions.requests.get(rid) for rid in rids)
-    return all(
+    records = [runtime.worker_sessions.requests.get(rid) for rid in rids]
+    if all(
         record is not None
         and not record.complete
         and record.request.operation == "query"
+        for record in records
+    ):
+        return True
+    if not write_prefill_allowed(phase):
+        return False
+    # A forward that mixes a query with a write has no measured equivalent, so
+    # the opt-in covers pure writes only.
+    return all(
+        record is not None
+        and not record.complete
+        and record.request.operation == "commit"
         for record in records
     )

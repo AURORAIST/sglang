@@ -233,6 +233,22 @@ def open_decision(scheduler, protected, trigger):
     }
 
 
+def _native_mamba_slots(cache, slot):
+    """Read the native slot layout. Never synchronize a lazy device buffer."""
+    from sglang.srt.memory.counts import count_buffer_slots, count_index_slots
+
+    index = getattr(slot, "mamba_pool_idx", None)
+    buffer = getattr(slot, "mamba_ping_pong_track_buffer", None)
+    holder = getattr(cache, "req_to_token_pool", None)
+    lazy = getattr(holder, "enable_mamba_extra_buffer_lazy", False)
+    if buffer is not None and lazy and getattr(getattr(buffer, "device", None), "type", None) != "cpu":
+        return None
+    try:
+        return count_index_slots(index) + count_buffer_slots(buffer, lazy)
+    except (AttributeError, TypeError, RuntimeError, ValueError):
+        return None
+
+
 def _slot_view(scheduler, cache, controller, session, slot):
     native = controller.get(session) if controller is not None else None
     version = getattr(slot, "memory_version", None)
@@ -242,12 +258,32 @@ def _slot_view(scheduler, cache, controller, session, slot):
     page = getattr(cache, "page_size", 1) or 1
     rows = max(0, allocated - protected)
     mamba = getattr(slot, "mamba_pool_idx", None)
+    # Read-only state-pool ownership metadata. These fields distinguish a
+    # detached old version from a physically released slot.
+    workers = _worker_sessions(scheduler)
+    pool = getattr(workers, "pool", None)
+    current = pool.published(session) if pool is not None else None
+    leases = getattr(pool, "_leases", {}) if pool is not None else {}
+    # Native SessionSlot is not a StatePool SlotHandle. Join by session,
+    # then look up exact MEM generations, never by native slot index.
+    lease_refs = int(leases.get(current, 0)) if current is not None else None
+    deferred = getattr(workers, "deferred_slots", {}) if workers is not None else {}
+    deferred_handles = deferred.get(session, ()) if deferred is not None else ()
     return {
         "session": anon(session),
         "instance": instance_of(scheduler, session),
         "read_mode": read_mode_of(scheduler, session),
         "mem_version": version,
         "published_version": _published_versions(scheduler).get(session),
+        "current_published_slot": getattr(current, "slot", None),
+        "current_published_generation": getattr(current, "generation", None),
+        "current_published": current is not None if pool is not None else None,
+        "lease_refs": lease_refs,
+        "deferred_release": bool(deferred_handles) if workers is not None else None,
+        "deferred_slots": len(deferred_handles) if workers is not None else None,
+        "deferred_lease_refs": (
+            sum(leases.get(h, 0) for h in deferred_handles) if pool is not None else None
+        ),
         "kv_slot": getattr(slot, "req_pool_idx", None),
         "kv_committed_len": getattr(slot, "kv_committed_len", 0),
         "kv_allocated_len": allocated,
@@ -255,6 +291,7 @@ def _slot_view(scheduler, cache, controller, session, slot):
         "reclaimable_rows": int(rows),
         "reclaimable_pages": int(-(-rows // page)),
         "mamba_present": mamba is not None,
+        "mamba_slots": _native_mamba_slots(cache, slot),
         "prefix_cover": getattr(slot, "kv_committed_len", 0),
         "last_active_ms": round(
             getattr(native, "last_active_time", 0.0) * 1000.0, 3
@@ -326,6 +363,14 @@ def allocators(scheduler):
     return _allocators(scheduler)
 
 
+def slot_view(scheduler, cache, session, slot):
+    """Read-only pre-action view of session ownership and physical state."""
+    if not ENABLED:
+        return {}
+    controller = getattr(scheduler, "session_controller", None)
+    return _slot_view(scheduler, cache, controller, session, slot)
+
+
 def prefix_of(scheduler, session, cover):
     """Identity of the victim's covered prefix; call before the rows return."""
     if not ENABLED:
@@ -347,6 +392,7 @@ def note_release(
     prefix_why=None,
     slot_version=None,
     slot_pool_idx=None,
+    slot_before=None,
 ):
     """Record one release attempt; registers the pre-release prefix identity."""
     if not ENABLED or decision is None:
@@ -372,6 +418,23 @@ def note_release(
         "error": error,
         "slot_version": slot_version,
         "kv_slot": slot_pool_idx,
+        "slot_before": slot_before,
+        "predicted_release": (
+            None if slot_before is None else {
+                "kv_rows": int(slot_before.get("reclaimable_rows", 0)),
+                "mamba_slots": slot_before.get("mamba_slots"),
+                "published_mem_slots": 0,
+            }
+        ),
+        "system_delta": {
+            key: (
+                after[key] - before[key]
+                if key in before and key in after
+                and isinstance(before[key], int) and isinstance(after[key], int)
+                else None
+            )
+            for key in ("kv_rows_available","req_rows_available","mamba_slots_available")
+        },
         "version_at_release": _published_versions(scheduler).get(session),
     }
     if error is None:

@@ -48,6 +48,9 @@ def make_mount(monkeypatch, *, chunked_prefill=None):
 
     def control(envelope):
         calls.append(dict(envelope))
+        if envelope["action"] == "rewind":
+            # A rollback keeps the record: the retried forward writes it again.
+            return {"status": "idle"}
         runtime.worker_sessions.requests.pop(envelope["request_id"], None)
         return {"status": "idle"}
 
@@ -56,9 +59,11 @@ def make_mount(monkeypatch, *, chunked_prefill=None):
     return memory, runtime
 
 
-def add_record(runtime, rid, *, complete=False):
+def add_record(runtime, rid, *, complete=False, written=0):
     request = MemoryRequest.from_rid(rid)
-    record = SimpleNamespace(request=request, complete=complete, slot=0)
+    record = SimpleNamespace(
+        request=request, complete=complete, slot=0, written=written
+    )
     runtime.worker_sessions.requests[rid] = record
     return record
 
@@ -128,6 +133,38 @@ def test_commit_cannot_be_split_by_chunked_prefill(monkeypatch):
     assert "chunked prefill" in rejection.abort_message
 
 
+def test_query_chunks_allow_tile_bounded_commit_with_chunked_prefill(monkeypatch):
+    monkeypatch.setenv("MEMT_EXPERIMENT_QUERY_CHUNKS", "1")
+    monkeypatch.setenv("MEMT_PREFILL_TILE", "64")
+    memory, runtime = make_mount(monkeypatch, chunked_prefill=512)
+    add_record(runtime, COMMIT)
+
+    assert memory.check_admission(gen(COMMIT)) is None
+
+
+def test_query_chunks_reject_budget_smaller_than_commit_tile(monkeypatch):
+    monkeypatch.setenv("MEMT_EXPERIMENT_QUERY_CHUNKS", "1")
+    monkeypatch.setenv("MEMT_PREFILL_TILE", "512")
+    memory, runtime = make_mount(monkeypatch, chunked_prefill=256)
+    add_record(runtime, COMMIT)
+
+    rejection = memory.check_admission(gen(COMMIT))
+
+    assert "prefill tile" in rejection.abort_message
+
+
+def test_query_chunks_reject_merged_commit_without_tile(monkeypatch):
+    monkeypatch.setenv("MEMT_EXPERIMENT_QUERY_CHUNKS", "1")
+    monkeypatch.setenv("MEMT_PREFILL_TILE", "0")
+    memory, runtime = make_mount(monkeypatch, chunked_prefill=512)
+    add_record(runtime, COMMIT)
+    memory._merged_commit.add(COMMIT)
+
+    rejection = memory.check_admission(gen(COMMIT))
+
+    assert "commit prefill tile" in rejection.abort_message
+
+
 def test_query_session_must_match_its_prepared_record(monkeypatch):
     memory, runtime = make_mount(monkeypatch)
     add_record(runtime, QUERY)
@@ -192,19 +229,31 @@ def test_finished_requests_are_retired_from_the_batch(monkeypatch):
     ]
 
 
-def test_a_query_may_be_retried_but_a_commit_may_not(monkeypatch):
+def test_a_query_may_be_retried_and_a_written_commit_rolls_back(monkeypatch):
     memory, runtime = make_mount(monkeypatch)
     add_record(runtime, QUERY)
-    add_record(runtime, COMMIT)
+    add_record(runtime, COMMIT, written=4)
 
     memory.on_retract(SimpleNamespace(rid=QUERY))
     memory.on_retract(SimpleNamespace(rid=COMMIT))
 
-    # The query keeps its prepared record so the retried forward can plan it.
-    assert list(runtime.worker_sessions.requests) == [QUERY]
+    # The query keeps its prepared record so the retried forward can plan it; the
+    # commit keeps its record too, with the rows it wrote rolled back first.
+    assert list(runtime.worker_sessions.requests) == [QUERY, COMMIT]
     assert runtime.calls == [
-        {"action": "fence", "session": "s1", "request_id": COMMIT}
+        {"action": "rewind", "session": "s1", "request_id": COMMIT}
     ]
+
+
+def test_an_unwritten_commit_is_retried_without_a_rollback(monkeypatch):
+    memory, runtime = make_mount(monkeypatch)
+    add_record(runtime, COMMIT)
+
+    memory.on_retract(SimpleNamespace(rid=COMMIT))
+
+    # Nothing reached the candidate, so the retry is the payload's first write.
+    assert runtime.calls == []
+    assert list(runtime.worker_sessions.requests) == [COMMIT]
 
 
 def test_a_finished_commit_is_not_fenced_again_on_retract(monkeypatch):
