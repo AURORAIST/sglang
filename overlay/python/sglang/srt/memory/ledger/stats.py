@@ -27,6 +27,7 @@ Tier and action names come from ``sglang.srt.ledger.accounting``. Nothing here i
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 from collections import OrderedDict
@@ -84,16 +85,394 @@ COUNTERS = (
 )
 
 
-def migration_direction(action):
-    """A transfer leaving the GPU is D2H; everything else brings it back."""
-    return "d2h" if action == "evict" else "h2d"
+
+class Stats:
+    @staticmethod
+    def migration_direction(action):
+        """A transfer leaving the GPU is D2H; everything else brings it back."""
+        return "d2h" if action == "evict" else "h2d"
+
+    @staticmethod
+    def _observe_scoped(record, failed):
+        """Expose ledger traffic on the process's existing /metrics endpoint."""
+        from sglang.srt.memory.metrics import observe_ledger
+
+        observe_ledger(record["kind"], failed=failed)
+
+    @staticmethod
+    def _json_safe(values):
+        # A JSON response cannot carry inf/nan; an infinite rho is still reported
+        # as "not profitable" through is_profitable.
+        return {
+            key: value
+            if not isinstance(value, float) or math.isfinite(value)
+            else None
+            for key, value in values.items()
+        }
+
+    @staticmethod
+    def _sum_into(target, source):
+        """Add counters or nested dicts of counters; identities are not summed."""
+        for key, value in source.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                if isinstance(value, dict):
+                    _sum_into(target.setdefault(key, {}), value)
+                else:
+                    target.setdefault(key, value)
+                continue
+            # A field that one rank could not measure is None; adding to it would
+            # raise, and treating it as zero is what a sum over ranks means here.
+            target[key] = (target.get(key) or 0) + value
+
+    @staticmethod
+    def _merge_cost_model(target, source):
+        """Sum additive cost fields; prices and identities come from the first rank."""
+        for name in (
+            "vector",
+            "priced",
+            "saving",
+            "by_session",
+            "by_tenant",
+            "avoidable",
+            "attribution",
+        ):
+            _sum_into(target.setdefault(name, {}), source.get(name) or {})
+        for name in ("total_cost", "total_saving"):
+            target[name] = target.get(name, 0.0) + (source.get(name) or 0.0)
+        if not target.get("unit_prices"):
+            target["unit_prices"] = dict(source.get("unit_prices") or {})
+        if not target.get("bottleneck"):
+            target["bottleneck"] = source.get("bottleneck")
+        if not target.get("saving_status"):
+            target["saving_status"] = source.get("saving_status")
+
+        # Ratios and per-token rates are derived quantities: summing them across
+        # ranks would multiply (not average) them, so they are rebuilt from the
+        # summed primitives.
+        vector = target.get("vector") or {}
+        total_tokens = (vector.get("prefill_tokens") or 0) + (
+            vector.get("decode_tokens") or 0
+        )
+        forward_ms = vector.get("compute_ms") or 0
+        vector["ms_per_1k_tokens"] = (
+            forward_ms / (total_tokens / 1000.0) if total_tokens > 0 else 0.0
+        )
+        prefill_tokens = vector.get("prefill_tokens") or 0
+        vector["ms_per_1k_prefill_tokens"] = (
+            (vector.get("prefill_ms") or 0) / (prefill_tokens / 1000.0)
+            if prefill_tokens > 0
+            else None
+        )
+        recomputed = vector.get("recompute_tokens") or 0
+        classified = recomputed - (vector.get("unknown_recompute_tokens") or 0)
+        vector["avoidable_ratio"] = (
+            (vector.get("avoidable_recompute_tokens") or 0) / classified
+            if classified > 0
+            else None
+        )
+        avoidable = target.get("avoidable") or {}
+        avoidable["ratio"] = vector["avoidable_ratio"]
+
+    @staticmethod
+    def merge_stats(payloads):
+        """Combine per-rank accounts: counters add up, derived ratios do not."""
+        sessions: dict[str, dict] = {}
+        retired: dict[str, dict] = {}
+        tenants: dict[str, dict] = {}
+        priced_ledger = False
+        tp_size = None
+        cost_model = None
+        ledger = None
+        transfer_enabled = False
+        transfer_pairs = []
+        slot_observation = None
+        eviction_policy = None
+        tenant_resources = None
+        resource_payloads = 0
+
+        def merge_session_map(target_map, payload_map):
+            for session_id, entry in (payload_map or {}).items():
+                key = session_id
+                existing = target_map.get(key)
+                if existing is not None and existing.get("instance") != entry.get("instance"):
+                    # The identifier was reused; keep the two lifecycles apart.
+                    key = f"{session_id}@{entry.get('instance')}"
+                target = target_map.setdefault(key, dict.fromkeys(COUNTERS, 0))
+                for name in COUNTERS:
+                    target[name] += entry.get(name) or 0
+                for name in ("tenant_id", "partition_id", "instance"):
+                    if name in entry:
+                        target[name] = entry[name]
+                target["migration_group_bytes"] = (
+                    target.get("migration_group_bytes", 0)
+                    + (entry.get("migration_group_bytes") or 0)
+                )
+                if "economic" in entry and "economic" not in target:
+                    target["economic"] = entry["economic"]
+
+        for payload in payloads:
+            if not isinstance(payload, dict):
+                continue
+            priced_ledger = priced_ledger or bool(payload.get("priced_ledger"))
+            tp_size = tp_size or payload.get("tp_size")
+            transfer = payload.get("transfer")
+            if isinstance(transfer, dict):
+                transfer_enabled = transfer_enabled or bool(transfer.get("enabled"))
+                transfer_pairs.extend(transfer.get("pairs") or [])
+            observation = payload.get("slot_observation")
+            if isinstance(observation, dict):
+                if slot_observation is None:
+                    slot_observation = dict(observation)
+                else:
+                    for key, value in observation.items():
+                        if isinstance(value, (int, float)):
+                            current = slot_observation.get(key)
+                            if not isinstance(current, (int, float)) or value > current:
+                                slot_observation[key] = value
+            policy_view = payload.get("eviction_policy")
+            if isinstance(policy_view, dict):
+                if eviction_policy is None:
+                    eviction_policy = dict(policy_view)
+                else:
+                    for key, value in policy_view.items():
+                        if isinstance(value, (int, float)):
+                            current = eviction_policy.get(key)
+                            if not isinstance(current, (int, float)) or value > current:
+                                eviction_policy[key] = value
+            if isinstance(payload.get("ledger"), dict):
+                if ledger is None:
+                    ledger = {
+                        "enabled": False,
+                        "run_id": None,
+                        "events": 0,
+                        "failures": 0,
+                        "conversations": {},
+                        "turns": {},
+                        "requests": {},
+                        "tenants": {},
+                    }
+                _merge_ledger(ledger, payload["ledger"])
+            if isinstance(payload.get("cost_model"), dict):
+                if cost_model is None:
+                    cost_model = {
+                        "vector": {},
+                        "priced": {},
+                        "saving": {},
+                        "total_cost": 0.0,
+                        "total_saving": 0.0,
+                        "by_session": {},
+                        "by_tenant": {},
+                        "avoidable": {},
+                        "attribution": {},
+                        "unit_prices": {},
+                    }
+                _merge_cost_model(cost_model, payload["cost_model"])
+            # Closed lifecycles are consequences of a rank, not of a session that
+            # exists, so they travel in their own view instead of ``sessions``.
+            merge_session_map(sessions, payload.get("sessions"))
+            merge_session_map(retired, payload.get("retired"))
+            for tenant_id, entry in (payload.get("tenants") or {}).items():
+                _sum_into(tenants.setdefault(tenant_id, {}), entry)
+            source_resources = payload.get("tenant_resources")
+            if isinstance(source_resources, dict):
+                resource_payloads += 1
+                if tenant_resources is None:
+                    tenant_resources = {
+                        "schema": source_resources.get("schema", 1),
+                        "read_only": True,
+                        "capacity": {},
+                        "tenants": {},
+                        "totals": {},
+                        "overflow_tenants": 0,
+                        "semantics": dict(source_resources.get("semantics") or {}),
+                        "fairness": copy.deepcopy(
+                            source_resources.get("fairness") or {}
+                        ),
+                    }
+                _sum_into(
+                    tenant_resources["capacity"],
+                    source_resources.get("capacity") or {},
+                )
+                _sum_into(
+                    tenant_resources["tenants"],
+                    source_resources.get("tenants") or {},
+                )
+                _sum_into(
+                    tenant_resources["totals"],
+                    source_resources.get("totals") or {},
+                )
+                tenant_resources["overflow_tenants"] += int(
+                    source_resources.get("overflow_tenants") or 0
+                )
+                for key, value in (source_resources.get("semantics") or {}).items():
+                    tenant_resources["semantics"].setdefault(key, value)
+        result = {
+            "sessions": sessions,
+            "retired": retired,
+            "tenants": tenants,
+            "ledger": ledger if ledger is not None else {"enabled": False},
+            "priced_ledger": priced_ledger,
+            "tp_size": tp_size,
+            "transfer": {
+                "enabled": transfer_enabled,
+                "transfers": len(transfer_pairs),
+                "pairs": transfer_pairs,
+            },
+        }
+        if cost_model is not None:
+            result["cost_model"] = cost_model
+        if tenant_resources is not None:
+            if resource_payloads > 1:
+                try:
+                    from sglang.srt.memory.ledger.tenant_resources import (
+                        compute_fairness,
+                    )
+
+                    tenant_resources["fairness"] = compute_fairness(tenant_resources)
+                except Exception:  # noqa: BLE001 - keep the raw ledger available
+                    tenant_resources.pop("fairness", None)
+            result["tenant_resources"] = tenant_resources
+        if slot_observation is not None:
+            result["slot_observation"] = slot_observation
+        if eviction_policy is not None:
+            result["eviction_policy"] = eviction_policy
+        return result
+
+    @staticmethod
+    def _merge_ledger(target, source):
+        """Fold one rank's scoped views into another, then rebuild derived ratios.
+
+        Counters, byte-seconds and priced costs add up; hit rates and reset rates
+        are ratios, so summing them would inflate the value. They are rebuilt from
+        the summed primitives instead.
+        """
+        target["enabled"] = bool(target.get("enabled")) or bool(source.get("enabled"))
+        target["run_id"] = target.get("run_id") or source.get("run_id")
+        target["events"] = target.get("events", 0) + (source.get("events") or 0)
+        target["failures"] = target.get("failures", 0) + (source.get("failures") or 0)
+        for section in ("conversations", "tenants"):
+            for key, entry in (source.get(section) or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                _sum_into(target[section].setdefault(key, {}), entry)
+        for section in ("turns", "requests"):
+            for key, entries in (source.get(section) or {}).items():
+                target[section].setdefault(key, []).extend(entries or [])
+        for entries in target["requests"].values():
+            entries.sort(key=lambda entry: entry.get("ts_ns", 0))
+            del entries[:-64]
+        for entry in target["conversations"].values():
+            reads = entry.get("tokens_read") or 0
+            reused = entry.get("tokens_reused") or 0
+            entry["token_hit_rate"] = (reused / reads) if reads else None
+            commits = entry.get("commits") or 0
+            resets = entry.get("kv_resets") or 0
+            entry["reset_per_commit"] = (resets / commits) if commits else None
+            cost = entry.get("cost") or {}
+            actual = cost.get("actual") or {}
+            if actual:
+                cost["total_actual"] = sum(actual.values())
+                cost["bottleneck"] = max(actual, key=actual.get)
+        for entry in target["tenants"].values():
+            if entry.get("cost"):
+                entry["total_cost"] = sum(entry["cost"].values())
+            reads = entry.get("tokens_read") or 0
+            entry["token_hit_rate"] = (
+                (entry.get("tokens_reused") or 0) / reads if reads else None
+            )
+
+    @staticmethod
+    def accounting(scheduler):
+        """The registry of the rank that keeps the account, else ``None``.
+
+        Every TP rank executes the same control action, so only the first one
+        writes the session-level counters: one account per DP rank, not one per TP
+        rank. Migration bytes are the exception - they are per rank by definition,
+        so every rank records its own shard and the reader needs ``tp_size``.
+        """
+        ps = getattr(scheduler, "ps", None)
+        rank = getattr(ps, "attn_tp_rank", 0)
+        if rank not in (0, None):
+            return None
+        return registry
+
+    @staticmethod
+    def account_migration(
+        scheduler, session_id, migration_id, action, stats, *, request_id=None
+    ):
+        """One finished transfer: counters, ledger cost, and native metrics."""
+        payload = stats or {}
+        # The ledger's transfer price owns the cost; feed it here, in the one place
+        # that already sees every finished transfer. This must happen before the
+        # ledger check: a duration is a fact even when no ledger store is
+        # configured.
+        default_migration_cost().observe(action, float(payload.get("duration") or 0.0))
+        try:
+            store = accounting(scheduler)
+            if store is None:
+                return False
+            from sglang.srt.ledger.events.schema import MigrationReason
+
+            # The action is the reason: this tree has no idle-timeout eviction, so
+            # every eviction frees capacity for a requester and every restore /
+            # ensure_gpu brings rows back for a query. The evicted session's tenant
+            # is the one that lost residency; the tenant that caused the pressure
+            # is not in the migration envelope, so it stays unattributed.
+            evicting = action in ("evict", "make_gpu_room")
+            reason = (
+                MigrationReason.EVICT_CAPACITY
+                if evicting
+                else MigrationReason.RESTORE_DEMAND
+            )
+            tp_size = getattr(getattr(scheduler, "ps", None), "attn_tp_size", 1)
+            recorded = store.record_migration(
+                session_id,
+                migration_id,
+                action,
+                stats,
+                tp_size=tp_size,
+                scheduler=scheduler,
+                reason=reason,
+                victim_tenant_id=store.tenant(session_id) if evicting else None,
+                request_id=request_id,
+            )
+            payload = stats or {}
+            if recorded:
+                from sglang.srt.memory.metrics import observe_migration
+
+                observe_migration(
+                    migration_direction(action),
+                    int(payload.get("bytes") or 0),
+                    float(payload.get("duration") or 0.0),
+                )
+            return recorded
+        except Exception:  # noqa: BLE001 - a transfer already happened
+            return False
+
+    @staticmethod
+    def account_migration_failure(scheduler, session_id, action, error):
+        """A transfer that raised is a failure, never a cost."""
+        store = accounting(scheduler)
+        if store is None:
+            return
+        direction, _ = store.record_migration_failure(session_id, action, error)
+        from sglang.srt.memory.metrics import observe_migration_failure
+
+        observe_migration_failure(direction)
+
+_json_safe = Stats._json_safe
+_merge_cost_model = Stats._merge_cost_model
+_merge_ledger = Stats._merge_ledger
+_observe_scoped = Stats._observe_scoped
+_sum_into = Stats._sum_into
+account_migration = Stats.account_migration
+account_migration_failure = Stats.account_migration_failure
+accounting = Stats.accounting
+merge_stats = Stats.merge_stats
+migration_direction = Stats.migration_direction
 
 
-def _observe_scoped(record, failed):
-    """Expose ledger traffic on the process's existing /metrics endpoint."""
-    from sglang.srt.memory.metrics import observe_ledger
 
-    observe_ledger(record["kind"], failed=failed)
 
 
 import logging
@@ -137,6 +516,9 @@ class MemoryStatsRegistry:
         # they are no longer sessions: the live view must not list them.
         self.retired: set[str] = set()
         self.tenant_of: dict[str, str] = {}
+        # Closed sessions keep their tenant here until flush_retired so the
+        # post-close snapshot still attributes counters to the right tenant.
+        self.retired_tenant: dict[str, str] = {}
         self.instance_of: dict[str, str] = {}
         self.ledger = (
             self._open_ledger() if ledger is None else (None if ledger is False else ledger)
@@ -189,6 +571,7 @@ class MemoryStatsRegistry:
             self.session_stats[session_id] = MemoryStats()
         if tenant_id is not None:
             self.tenant_of[session_id] = tenant_id
+            self.retired_tenant.pop(session_id, None)
         counters = self.session_stats.setdefault(session_id, MemoryStats())
         # A create is a new lifecycle, so an identifier that a previous close
         # retired is live again.
@@ -200,6 +583,7 @@ class MemoryStatsRegistry:
         """Return a session's counters, learning its tenant if it is new."""
         if tenant_id is not None and session_id not in self.tenant_of:
             self.tenant_of[session_id] = tenant_id
+            self.retired_tenant.pop(session_id, None)
         return self.session_stats.setdefault(session_id, MemoryStats())
 
     def place_session(
@@ -249,7 +633,7 @@ class MemoryStatsRegistry:
                 raise
             self.lifecycle_violations += 1
 
-    def release(self, session_id):
+    def release(self, session_id, *, tenant_id=None, instance=None):
         """Retire a session's account when its lifecycle closes.
 
         ``close`` is the end of the lifecycle, so the identifier must stop being
@@ -257,8 +641,18 @@ class MemoryStatsRegistry:
         end-of-run snapshot every experiment writes is taken after all sessions
         closed, and the report reads migrations and KV hits from it.
         """
-        if session_id in self.session_stats:
-            self.retired.add(session_id)
+        if session_id not in self.session_stats or session_id in self.retired:
+            return
+        # The scoped ledger closes the conversation and integrates the final
+        # residency interval on ``close``; without this record a session could
+        # retire with closed=False and its last slot interval unbilled.
+        self.scoped.record(
+            "close",
+            tenant_id or self.tenant(session_id),
+            session_id,
+            instance=instance if instance is not None else self.instance_of.get(session_id),
+        )
+        self.retired.add(session_id)
 
     def flush_retired(self):
         """Forget the counters of closed lifecycles; live sessions are kept.
@@ -273,6 +667,7 @@ class MemoryStatsRegistry:
             if self.session_stats.pop(session_id, None) is not None:
                 flushed += 1
             self.tenant_of.pop(session_id, None)
+            self.retired_tenant.pop(session_id, None)
             self.instance_of.pop(session_id, None)
         self.retired.clear()
         # Counterfactual history is round-scoped too; otherwise the next run
@@ -281,7 +676,9 @@ class MemoryStatsRegistry:
         return flushed
 
     def tenant(self, session_id):
-        return self.tenant_of.get(session_id, "default")
+        return self.tenant_of.get(
+            session_id, self.retired_tenant.get(session_id, "default")
+        )
 
     def learn_tenant(self, session_id, tenant_id):
         """Replicate a session's tenant on every attention-TP rank.
@@ -295,10 +692,15 @@ class MemoryStatsRegistry:
         """
         if tenant_id:
             self.tenant_of[session_id] = tenant_id
+            self.retired_tenant.pop(session_id, None)
 
     def forget_tenant(self, session_id):
         """Drop the replicated binding when the lifecycle ends, on every rank."""
-        self.tenant_of.pop(session_id, None)
+        tenant = self.tenant_of.pop(session_id, None)
+        if tenant and session_id in self.session_stats:
+            # The counters stay as a retired account after close; keeping the
+            # tenant here is what lets the post-close view group them correctly.
+            self.retired_tenant[session_id] = tenant
 
     def partition(self, session_id):
         """The ledger partition of this lifecycle, not just of the identifier."""
@@ -718,14 +1120,19 @@ class MemoryStatsRegistry:
                 session=session_id,
                 tenant=victim_tenant_id
                 or tenant_id
-                or self.tenant_of.get(session_id, ""),
+                or self.tenant_of.get(
+                    session_id, self.retired_tenant.get(session_id, "")
+                ),
                 bytes=nbytes * max(int(tp_size or 1), 1),
                 cost_ns=int(seconds * 1e9),
             )
         else:
             self.transfers.take(
                 session=session_id,
-                tenant=tenant_id or self.tenant_of.get(session_id, ""),
+                tenant=tenant_id
+                or self.tenant_of.get(
+                    session_id, self.retired_tenant.get(session_id, "")
+                ),
             )
         return True
 
@@ -837,11 +1244,39 @@ class MemoryStatsRegistry:
             getattr(runtime, "worker_sessions", None), "residency", None
         )
         gpu = getattr(residency, "gpu", None)
-        gpu_slots = getattr(gpu, "max_published", None)
+        gpu_slots = getattr(gpu, "published_budget", None) or getattr(
+            gpu, "max_published", None
+        )
         params = getattr(getattr(scheduler, "vdq", None), "params", None)
         weights = (
             params.tenant_weights if params is not None else Params.from_env().tenant_weights
         )
+        scoped_snapshot = self.scoped.snapshot()
+        tenant_resources = None
+        if scheduler is None or accounting(scheduler) is not None:
+            try:
+                from sglang.srt.memory.ledger.tenant_resources import (
+                    build_tenant_resources,
+                )
+
+                vdq = getattr(scheduler, "vdq", None)
+                planner = getattr(vdq, "planner", None)
+                residency_view = (
+                    residency.tenant_resources(self.tenant)
+                    if residency is not None
+                    else None
+                )
+                tenant_resources = build_tenant_resources(
+                    tenants=tenants,
+                    scoped_tenants=scoped_snapshot.get("tenants"),
+                    planner_resources=getattr(planner, "usage", None),
+                    resource_seconds=getattr(vdq, "resource_time", None),
+                    service_tenants=getattr(planner, "service", None),
+                    residency=residency_view,
+                    weights=weights,
+                )
+            except Exception:  # noqa: BLE001 - a read-only view must not break stats
+                tenant_resources = None
         result = {
             "sessions": sessions,
             # Closed lifecycles keep their final counters, not their existence.
@@ -850,7 +1285,7 @@ class MemoryStatsRegistry:
             # The scoped ledger is the request/commit/conversation view; the
             # session counters above stay as the flat compatibility shape the
             # eviction policy and existing reports read.
-            "ledger": self.scoped.snapshot(),
+            "ledger": scoped_snapshot,
             "priced_ledger": self.ledger is not None,
             "interference": self.interference.snapshot(gpu_slots, weights),
             # L2: 谁被换出、谁占了腾出的槽；替代反事实的公平证据。
@@ -871,6 +1306,8 @@ class MemoryStatsRegistry:
         }
         if cost_model is not None:
             result["cost_model"] = cost_model
+        if tenant_resources is not None:
+            result["tenant_resources"] = tenant_resources
         # L1: 三个池的容量与占用（只读视图）。取不到就少报，不影响其余字段。
         try:
             from sglang.srt.memory.resource.adapters import pool_view
@@ -879,6 +1316,19 @@ class MemoryStatsRegistry:
             if pools:
                 result["pools"] = pools
         except Exception:  # noqa: BLE001 - a read failure must not break the view
+            pass
+        try:
+            worker = getattr(runtime, "worker_sessions", None)
+            pool = getattr(worker, "pool", None)
+            observe = getattr(pool, "observation_snapshot", None)
+            if callable(observe):
+                result["slot_observation"] = observe()
+            eviction = getattr(getattr(worker, "residency", None), "eviction", None)
+            policy = getattr(eviction, "policy", None)
+            adaptive = getattr(policy, "adaptive_snapshot", None)
+            if callable(adaptive):
+                result["eviction_policy"] = adaptive()
+        except Exception:  # noqa: BLE001 - observation must not break the view
             pass
         return result
 
@@ -914,293 +1364,20 @@ class MemoryStatsRegistry:
         }
 
 
-def _json_safe(values):
-    # A JSON response cannot carry inf/nan; an infinite rho is still reported
-    # as "not profitable" through is_profitable.
-    return {
-        key: value
-        if not isinstance(value, float) or math.isfinite(value)
-        else None
-        for key, value in values.items()
-    }
 
 
-def _sum_into(target, source):
-    """Add counters or nested dicts of counters; identities are not summed."""
-    for key, value in source.items():
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            if isinstance(value, dict):
-                _sum_into(target.setdefault(key, {}), value)
-            else:
-                target.setdefault(key, value)
-            continue
-        # A field that one rank could not measure is None; adding to it would
-        # raise, and treating it as zero is what a sum over ranks means here.
-        target[key] = (target.get(key) or 0) + value
 
 
-def _merge_cost_model(target, source):
-    """Sum additive cost fields; prices and identities come from the first rank."""
-    for name in (
-        "vector",
-        "priced",
-        "saving",
-        "by_session",
-        "by_tenant",
-        "avoidable",
-        "attribution",
-    ):
-        _sum_into(target.setdefault(name, {}), source.get(name) or {})
-    for name in ("total_cost", "total_saving"):
-        target[name] = target.get(name, 0.0) + (source.get(name) or 0.0)
-    if not target.get("unit_prices"):
-        target["unit_prices"] = dict(source.get("unit_prices") or {})
-    if not target.get("bottleneck"):
-        target["bottleneck"] = source.get("bottleneck")
-    if not target.get("saving_status"):
-        target["saving_status"] = source.get("saving_status")
-
-    # Ratios and per-token rates are derived quantities: summing them across
-    # ranks would multiply (not average) them, so they are rebuilt from the
-    # summed primitives.
-    vector = target.get("vector") or {}
-    total_tokens = (vector.get("prefill_tokens") or 0) + (
-        vector.get("decode_tokens") or 0
-    )
-    forward_ms = vector.get("compute_ms") or 0
-    vector["ms_per_1k_tokens"] = (
-        forward_ms / (total_tokens / 1000.0) if total_tokens > 0 else 0.0
-    )
-    prefill_tokens = vector.get("prefill_tokens") or 0
-    vector["ms_per_1k_prefill_tokens"] = (
-        (vector.get("prefill_ms") or 0) / (prefill_tokens / 1000.0)
-        if prefill_tokens > 0
-        else None
-    )
-    recomputed = vector.get("recompute_tokens") or 0
-    classified = recomputed - (vector.get("unknown_recompute_tokens") or 0)
-    vector["avoidable_ratio"] = (
-        (vector.get("avoidable_recompute_tokens") or 0) / classified
-        if classified > 0
-        else None
-    )
-    avoidable = target.get("avoidable") or {}
-    avoidable["ratio"] = vector["avoidable_ratio"]
 
 
-def merge_stats(payloads):
-    """Combine per-rank accounts: counters add up, derived ratios do not."""
-    sessions: dict[str, dict] = {}
-    retired: dict[str, dict] = {}
-    tenants: dict[str, dict] = {}
-    priced_ledger = False
-    tp_size = None
-    cost_model = None
-    ledger = None
-    transfer_enabled = False
-    transfer_pairs = []
-
-    def merge_session_map(target_map, payload_map):
-        for session_id, entry in (payload_map or {}).items():
-            key = session_id
-            existing = target_map.get(key)
-            if existing is not None and existing.get("instance") != entry.get("instance"):
-                # The identifier was reused; keep the two lifecycles apart.
-                key = f"{session_id}@{entry.get('instance')}"
-            target = target_map.setdefault(key, dict.fromkeys(COUNTERS, 0))
-            for name in COUNTERS:
-                target[name] += entry.get(name) or 0
-            for name in ("tenant_id", "partition_id", "instance"):
-                if name in entry:
-                    target[name] = entry[name]
-            target["migration_group_bytes"] = (
-                target.get("migration_group_bytes", 0)
-                + (entry.get("migration_group_bytes") or 0)
-            )
-            if "economic" in entry and "economic" not in target:
-                target["economic"] = entry["economic"]
-
-    for payload in payloads:
-        if not isinstance(payload, dict):
-            continue
-        priced_ledger = priced_ledger or bool(payload.get("priced_ledger"))
-        tp_size = tp_size or payload.get("tp_size")
-        transfer = payload.get("transfer")
-        if isinstance(transfer, dict):
-            transfer_enabled = transfer_enabled or bool(transfer.get("enabled"))
-            transfer_pairs.extend(transfer.get("pairs") or [])
-        if isinstance(payload.get("ledger"), dict):
-            if ledger is None:
-                ledger = {
-                    "enabled": False,
-                    "run_id": None,
-                    "events": 0,
-                    "failures": 0,
-                    "conversations": {},
-                    "turns": {},
-                    "requests": {},
-                    "tenants": {},
-                }
-            _merge_ledger(ledger, payload["ledger"])
-        if isinstance(payload.get("cost_model"), dict):
-            if cost_model is None:
-                cost_model = {
-                    "vector": {},
-                    "priced": {},
-                    "saving": {},
-                    "total_cost": 0.0,
-                    "total_saving": 0.0,
-                    "by_session": {},
-                    "by_tenant": {},
-                    "avoidable": {},
-                    "attribution": {},
-                    "unit_prices": {},
-                }
-            _merge_cost_model(cost_model, payload["cost_model"])
-        # Closed lifecycles are consequences of a rank, not of a session that
-        # exists, so they travel in their own view instead of ``sessions``.
-        merge_session_map(sessions, payload.get("sessions"))
-        merge_session_map(retired, payload.get("retired"))
-        for tenant_id, entry in (payload.get("tenants") or {}).items():
-            _sum_into(tenants.setdefault(tenant_id, {}), entry)
-    result = {
-        "sessions": sessions,
-        "retired": retired,
-        "tenants": tenants,
-        "ledger": ledger if ledger is not None else {"enabled": False},
-        "priced_ledger": priced_ledger,
-        "tp_size": tp_size,
-        "transfer": {
-            "enabled": transfer_enabled,
-            "transfers": len(transfer_pairs),
-            "pairs": transfer_pairs,
-        },
-    }
-    if cost_model is not None:
-        result["cost_model"] = cost_model
-    return result
 
 
-def _merge_ledger(target, source):
-    """Fold one rank's scoped views into another, then rebuild derived ratios.
-
-    Counters, byte-seconds and priced costs add up; hit rates and reset rates
-    are ratios, so summing them would inflate the value. They are rebuilt from
-    the summed primitives instead.
-    """
-    target["enabled"] = bool(target.get("enabled")) or bool(source.get("enabled"))
-    target["run_id"] = target.get("run_id") or source.get("run_id")
-    target["events"] = target.get("events", 0) + (source.get("events") or 0)
-    target["failures"] = target.get("failures", 0) + (source.get("failures") or 0)
-    for section in ("conversations", "tenants"):
-        for key, entry in (source.get(section) or {}).items():
-            if not isinstance(entry, dict):
-                continue
-            _sum_into(target[section].setdefault(key, {}), entry)
-    for section in ("turns", "requests"):
-        for key, entries in (source.get(section) or {}).items():
-            target[section].setdefault(key, []).extend(entries or [])
-    for entries in target["requests"].values():
-        entries.sort(key=lambda entry: entry.get("ts_ns", 0))
-        del entries[:-64]
-    for entry in target["conversations"].values():
-        reads = entry.get("tokens_read") or 0
-        reused = entry.get("tokens_reused") or 0
-        entry["token_hit_rate"] = (reused / reads) if reads else None
-        commits = entry.get("commits") or 0
-        resets = entry.get("kv_resets") or 0
-        entry["reset_per_commit"] = (resets / commits) if commits else None
-        cost = entry.get("cost") or {}
-        actual = cost.get("actual") or {}
-        if actual:
-            cost["total_actual"] = sum(actual.values())
-            cost["bottleneck"] = max(actual, key=actual.get)
-    for entry in target["tenants"].values():
-        if entry.get("cost"):
-            entry["total_cost"] = sum(entry["cost"].values())
-        reads = entry.get("tokens_read") or 0
-        entry["token_hit_rate"] = (
-            (entry.get("tokens_reused") or 0) / reads if reads else None
-        )
 
 
-def accounting(scheduler):
-    """The registry of the rank that keeps the account, else ``None``.
-
-    Every TP rank executes the same control action, so only the first one
-    writes the session-level counters: one account per DP rank, not one per TP
-    rank. Migration bytes are the exception - they are per rank by definition,
-    so every rank records its own shard and the reader needs ``tp_size``.
-    """
-    ps = getattr(scheduler, "ps", None)
-    rank = getattr(ps, "attn_tp_rank", 0)
-    if rank not in (0, None):
-        return None
-    return registry
 
 
-def account_migration(
-    scheduler, session_id, migration_id, action, stats, *, request_id=None
-):
-    """One finished transfer: counters, ledger cost, and native metrics."""
-    payload = stats or {}
-    # The ledger's transfer price owns the cost; feed it here, in the one place
-    # that already sees every finished transfer. This must happen before the
-    # ledger check: a duration is a fact even when no ledger store is
-    # configured.
-    default_migration_cost().observe(action, float(payload.get("duration") or 0.0))
-    try:
-        store = accounting(scheduler)
-        if store is None:
-            return False
-        from sglang.srt.ledger.events.schema import MigrationReason
-
-        # The action is the reason: this tree has no idle-timeout eviction, so
-        # every eviction frees capacity for a requester and every restore /
-        # ensure_gpu brings rows back for a query. The evicted session's tenant
-        # is the one that lost residency; the tenant that caused the pressure
-        # is not in the migration envelope, so it stays unattributed.
-        evicting = action in ("evict", "make_gpu_room")
-        reason = (
-            MigrationReason.EVICT_CAPACITY
-            if evicting
-            else MigrationReason.RESTORE_DEMAND
-        )
-        tp_size = getattr(getattr(scheduler, "ps", None), "attn_tp_size", 1)
-        recorded = store.record_migration(
-            session_id,
-            migration_id,
-            action,
-            stats,
-            tp_size=tp_size,
-            scheduler=scheduler,
-            reason=reason,
-            victim_tenant_id=store.tenant(session_id) if evicting else None,
-            request_id=request_id,
-        )
-        payload = stats or {}
-        if recorded:
-            from sglang.srt.memory.metrics import observe_migration
-
-            observe_migration(
-                migration_direction(action),
-                int(payload.get("bytes") or 0),
-                float(payload.get("duration") or 0.0),
-            )
-        return recorded
-    except Exception:  # noqa: BLE001 - a transfer already happened
-        return False
 
 
-def account_migration_failure(scheduler, session_id, action, error):
-    """A transfer that raised is a failure, never a cost."""
-    store = accounting(scheduler)
-    if store is None:
-        return
-    direction, _ = store.record_migration_failure(session_id, action, error)
-    from sglang.srt.memory.metrics import observe_migration_failure
-
-    observe_migration_failure(direction)
 
 
 # Process-wide account for this scheduler rank.

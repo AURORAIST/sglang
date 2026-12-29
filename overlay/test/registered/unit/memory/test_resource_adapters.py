@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from sglang.srt.memory.resource.adapters import (
-    gpu_mem_usage,
-    kv_bytes_per_token,
-    mem_slot_bytes,
-    pool_view,
-)
+from sglang.srt.memory.resource.adapters import Adapters
+gpu_mem_usage = Adapters.gpu_mem_usage
+kv_bytes_per_token = Adapters.kv_bytes_per_token
+mem_slot_bytes = Adapters.mem_slot_bytes
+pool_view = Adapters.pool_view
 
 
 class _Pool:

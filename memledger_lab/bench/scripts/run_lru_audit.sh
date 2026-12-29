@@ -78,7 +78,7 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 set +e
-"$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit_trace.py" \
+"$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit.py trace" \
   --base-url "http://127.0.0.1:$PORT" \
   --out "$RUN_DIR/raw/client.jsonl" \
   --seg-tokens "$SEG_TOKENS" \
@@ -89,7 +89,7 @@ set +e
 TRACE_STATUS=$?
 set -e
 
-"$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit_meta.py" \
+"$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit.py meta" \
   --run-dir "$RUN_DIR" --port "$PORT" --gpu "$GPU" --model "$MODEL" \
   --seed "$SEED" --seg-tokens "$SEG_TOKENS" --next-tokens "$NEXT_TOKENS" \
   --max-new-tokens "$MAX_NEW_TOKENS" --tag "$TAG" --shape "$SHAPE"
@@ -101,10 +101,10 @@ if [ "$TAG" = "off" ]; then
   echo "control arm finished (audit off): $RUN_DIR/raw/client.jsonl"
 else
   if [ -n "${CONTROL_RUN:-}" ]; then
-    "$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit_report.py" \
+    "$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit.py report" \
       --run "$RUN_DIR" --control "$CONTROL_RUN"
   else
-    "$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit_report.py" \
+    "$PY" "$PROJECT_ROOT/memt-sglang/memledger_lab/bench/python/lru_audit.py report" \
       --run "$RUN_DIR"
   fi
 fi

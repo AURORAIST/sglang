@@ -27,15 +27,24 @@ __all__ = [
 
 def build_eviction_policy(name: str, residency=None, tenant_weights=None):
     """The victim-ranking algorithm selected by ``MEMT_POLICY``."""
+    from sglang.srt.memory.runtime.config import adaptive_eviction_enabled
+
+    adaptive = adaptive_eviction_enabled()
+    if adaptive and name != "vdq":
+        raise ValueError("MEMT_ADAPTIVE_EVICTION requires MEMT_POLICY=vdq")
     if name == "lru":
         return LRUPolicy()
     if name == "economic":
         return EconomicPolicy()
     if name == "vdq":
-        from sglang.srt.memory.memkv.victims import VdqVictimPolicy
+        from sglang.srt.memory.memkv.victims import (
+            AdaptiveVdqVictimPolicy,
+            VdqVictimPolicy,
+        )
 
         from sglang.srt.memory.adapters import tenant_of
-        return VdqVictimPolicy(residency, tenant_of=tenant_of)
+        policy = AdaptiveVdqVictimPolicy if adaptive else VdqVictimPolicy
+        return policy(residency, tenant_of=tenant_of)
     if name in {"drf", "space-fair"}:
         from sglang.srt.memory.memkv.victims import (
             DRFVictimPolicy,

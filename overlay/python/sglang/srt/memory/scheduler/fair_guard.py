@@ -26,6 +26,7 @@ import time
 
 from sglang.srt.memory.memkv.ledger import TenantLedger
 from sglang.srt.memory.params import Params
+from sglang.srt.memory.scheduler.fairness import TenantFairnessController
 
 
 class FairGuard:
@@ -53,6 +54,13 @@ class FairGuard:
         self.boosted = 0
         self.ttft_violations = 0
         self.gap_violations = 0
+        self.fairness = (
+            TenantFairnessController(params) if params.fair_scheduling else None
+        )
+        self._shared_fairness = False
+        self.fairness_admitted = 0
+        self.fairness_yielded = 0
+        self.fairness_forced = 0
         self._clock: float | None = None
 
     # -- the clock ----------------------------------------------------------
@@ -85,7 +93,11 @@ class FairGuard:
     # -- request lifecycle --------------------------------------------------
 
     def on_queued(self, req) -> None:
-        self.arrival.setdefault(req.rid, self.now())
+        now = self.now()
+        if req.rid not in self.arrival:
+            self.arrival[req.rid] = now
+            if self.fairness is not None and not self._shared_fairness:
+                self.fairness.note_demand(self.tenant(req), req, now)
 
     def on_abort(self, req) -> None:
         self.arrival.pop(req.rid, None)
@@ -97,6 +109,8 @@ class FairGuard:
 
     def is_behind(self, tenant: str, now: float | None = None) -> bool:
         """Whether this tenant is currently missing a protected objective."""
+        if self.params.objective == "tail":
+            return False
         stamp = self.behind.get(tenant)
         if stamp is None:
             return False
@@ -111,6 +125,8 @@ class FairGuard:
         """May this request start in this step, given who it competes with?"""
         tenant = self.tenant(req)
         now = self.now()
+        if self.fairness is not None:
+            self.fairness.refresh_if_due(now)
         counts = self._in_flight(inflight_reqs)
         if counts.get(tenant, 0) >= self.params.max_per_tenant:
             # Queue instead of admitting: the tenant already uses its lanes.
@@ -126,17 +142,34 @@ class FairGuard:
             self.boosted += 1
             self._serve(tenant)
             return True
+        if self.fairness is not None and self.fairness.is_under(tenant):
+            self.fairness_admitted += 1
+            self._serve(tenant)
+            return True
         lead = self.ledger.normalized(tenant, competing_counts, now) - floor
-        if lead > self.params.window_ms / 1000.0:
+        fairness_over = (
+            self.fairness is not None and self.fairness.is_over(tenant)
+        )
+        under_waiting = fairness_over and any(
+            other.rid != req.rid
+            and self.tenant(other) != tenant
+            and self.fairness.is_under(self.tenant(other))
+            for other in waiting_reqs
+        )
+        if lead > self.params.window_ms / 1000.0 or under_waiting:
             yielded = self.deferrals.get(tenant, 0)
             if yielded < self.params.max_deferrals:
                 self.deferrals[tenant] = yielded + 1
                 self.yielded += 1
+                if under_waiting:
+                    self.fairness_yielded += 1
                 return False
             # Bounded: after ``max_deferrals`` yields the tenant is served, so
             # the leading quantity cannot starve it.
             self.deferrals[tenant] = 0
             self.forced += 1
+            if under_waiting:
+                self.fairness_forced += 1
             self._serve(tenant)
             return True
         self._serve(tenant)
@@ -152,6 +185,20 @@ class FairGuard:
         if not queue:
             return
         now = self.now()
+        if self.fairness is not None:
+            self.fairness.refresh_if_due(now)
+
+        def fairness_rank(req):
+            if self.fairness is None:
+                return 1
+            tenant = self.tenant(req)
+            if self.params.objective != "tail" and now - self.arrival.get(req.rid, now) >= self.params.ttft_ms / 1000.0:
+                return 1
+            if self.fairness.is_under(tenant):
+                return 0
+            if self.fairness.is_over(tenant):
+                return 2
+            return 1
 
         def key(req):
             priority = getattr(req, "priority", None)
@@ -159,6 +206,7 @@ class FairGuard:
                 priority is None,
                 priority if priority is not None else 0,
                 0 if self.is_behind(self.tenant(req), now) else 1,
+                fairness_rank(req),
                 0 if preserve_order else self.arrival.get(req.rid, now),
             )
 
@@ -168,6 +216,11 @@ class FairGuard:
 
     def observe_outputs(self, batch, policy):
         """Scheduler-visible output progress only. HTTP delivery is measured by the client."""
+        if self.params.objective == "tail":
+            for req in batch.reqs:
+                if req.finished():
+                    self.on_abort(req)
+            return
         now = policy.now()
         for req in batch.reqs:
             rid = req.rid
@@ -193,19 +246,20 @@ class FairGuard:
         if duration_s <= 0 or not reqs:
             return
         now = self.now()
-        ttft = self.params.ttft_ms / 1000.0
-        gap = self.params.gap_ms / 1000.0
+        gap = None if self.params.objective == "tail" else self.params.gap_ms / 1000.0
         share = duration_s / len(reqs)
         for req in reqs:
             tenant = self.tenant(req)
+            if self.fairness is not None and not self._shared_fairness:
+                self.fairness.note_resource(tenant, "compute_s", share, now)
             arrival = self.arrival.get(req.rid)
-            if arrival is not None and req.rid not in self.first_token:
+            if gap is not None and arrival is not None and req.rid not in self.first_token:
                 self.first_token.add(req.rid)
                 if now - arrival > self.params.first_ms(req)/1000. + 1e-9:
                     self.ttft_violations += 1
                     self.behind[tenant] = now
             last = self.last_token.get(req.rid)
-            if last is not None and now - last > gap:
+            if gap is not None and last is not None and now - last > gap:
                 self.gap_violations += 1
                 self.behind[tenant] = now
             tokens = len(getattr(req, "origin_input_ids", ()) or ()) + len(
@@ -217,6 +271,8 @@ class FairGuard:
                 * duration_s
                 / max(self.params.kv_base, 1)
             )
+            if self.fairness is not None and not self._shared_fairness:
+                self.fairness.note_resource(tenant, "kv_hold_s", hold, now)
             self.ledger.charge(tenant, share + hold, now)
             self.last_token[req.rid] = now
             if getattr(req, "finished", lambda: False)():
@@ -224,7 +280,7 @@ class FairGuard:
 
     def snapshot(self) -> dict:
         now = self.now()
-        return {
+        report = {
             "enabled": True,
             "max_per_tenant": self.params.max_per_tenant,
             "window_ms": self.params.window_ms,
@@ -248,3 +304,12 @@ class FairGuard:
             },
             "ledger_s": self.ledger.snapshot(),
         }
+        if self.fairness is not None:
+            self.fairness.refresh_if_due(now)
+            report["fairness"] = self.fairness.snapshot()
+            report["fairness_actions"] = {
+                "admitted": self.fairness_admitted,
+                "yielded": self.fairness_yielded,
+                "forced": self.fairness_forced,
+            }
+        return report

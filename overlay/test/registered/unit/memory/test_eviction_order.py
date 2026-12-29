@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from sglang.srt.memory.mem.eviction import order_victims
+from sglang.srt.memory.mem.eviction import Eviction
+order_victims = Eviction.order_victims
 from sglang.srt.memory.resource import MoveEstimator, MoveMode, PoolKind
 
 

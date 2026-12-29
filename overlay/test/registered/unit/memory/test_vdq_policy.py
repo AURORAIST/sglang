@@ -14,29 +14,26 @@ import time
 
 import pytest
 
-from sglang.srt.memory.ledger.cost import (
-    COMMIT,
-    DECODE,
-    PREFILL,
-    Action,
-    ActionCost,
-    key_of,
-)
-from sglang.srt.memory.ledger.pricing import MigrationCost, default_migration_cost
+from sglang.srt.memory.ledger.cost import COMMIT, DECODE, PREFILL, Action, ActionCost, Cost
+key_of = Cost.key_of
+from sglang.srt.memory.ledger.pricing import MigrationCost, Pricing
+default_migration_cost = Pricing.default_migration_cost
 from sglang.srt.memory.memkv.ledger import TenantLedger
 from sglang.srt.memory.memkv.victims import (
     DRFVictimPolicy,
     SpaceFairVictimPolicy,
     VdqVictimPolicy,
 )
-from sglang.srt.memory.params import Params, tenant_weights_from_env
+from sglang.srt.memory.params import Params, ParamsOps
+tenant_weights_from_env = ParamsOps.tenant_weights_from_env
 from sglang.srt.memory.scheduler import (
     EconomicPolicy,
     LRUPolicy,
     build_eviction_policy,
 )
 from sglang.srt.memory.scheduler.vdq import VdqScheduler
-from sglang.srt.memory.system import build_system
+from sglang.srt.memory.system import System
+build_system = System.build_system
 
 
 class Req:

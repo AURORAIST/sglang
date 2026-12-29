@@ -4,7 +4,8 @@ from collections import Counter
 import pytest
 from sglang.srt.memory.runtime.state import StatePool
 from sglang.srt.memory.resource.admission import Free, Need, assess, native_snapshot, observe
-from pools229 import Bridge
+from pools229 import Pools229
+Bridge = Pools229.Bridge
 from test_service223 import policy,req
 
 

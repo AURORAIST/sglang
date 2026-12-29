@@ -68,127 +68,142 @@ MODEL_SERVER_VALUES = {
 }
 
 
-def validate_model_config(config):
-    """Return the MemT family and validated memory configuration."""
-    model = memt_model(config)
-    if model == "memt-nano":
-        from sglang.srt.models.memt.qwen.config import parse_memory_config
-    elif model == "memt-flash":
-        from sglang.srt.models.memt.deepseek.config import parse_memory_config
-    elif model == "memt-pro":
-        from sglang.srt.models.memt.nemotron.config import parse_memory_config
-    else:
-        raise ValueError(
-            "Only MemT-1.0-Nano, MemT-1.0-Flash and MemT-1.0-Pro configs are supported"
-        )
-    return model, parse_memory_config(config)
 
-
-def validate_runtime_config(config, override, capacity_overrides):
-    if not isinstance(override, Mapping) or set(override) - {"memt_runtime"}:
-        raise ValueError(
-            "Model structure must come from config.json; only memt_runtime may be overridden"
-        )
-    declared = config.get("memt_runtime", {})
-    updated = override.get("memt_runtime", {})
-    if not isinstance(declared, Mapping) or not isinstance(updated, Mapping):
-        raise ValueError("memt_runtime must be an object")
-    runtime = {**asdict(RuntimeConfig()), **declared, **updated}
-    runtime.update(
-        {name: value for name, value in capacity_overrides.items() if value is not None}
-    )
-    return asdict(RuntimeConfig.from_hf_config({"memt_runtime": runtime}))
-
-
-def _validate_query_coalescing_layout(args, model):
-    """Coalescing layouts: hard limits plus the validated Flash MoE split.
-
-    Nano: the TP leader broadcasts each decision on the attention-TP group, which
-    needs no DP attention (already enforced for Nano) and works for any TP size.
-    Flash: the DP path all-reduces one row per DP rank on the world group, so it
-    needs DP attention with attention TP1 (tp == dp) and DP >= 2. ep == tp is
-    not required by coalescing itself; it is kept so coalescing is only offered
-    on the MoE split that was validated, not on ep != tp layouts.
-    """
-    tp, dp, ep = args.tp_size, args.dp_size, args.ep_size
-    if model == "memt-nano":
-        return
-    if not (args.enable_dp_attention and dp >= 2 and tp == dp and ep == tp):
-        raise ValueError(
-            "Query coalescing requires DP attention with attention TP1 "
-            f"(tp == dp == ep, dp >= 2); got tp={tp}, dp={dp}, ep={ep}"
-        )
-
-
-def validate_server_args(
-    args,
-    model,
-    *,
-    chunk_tokens,
-    runtime,
-    config_file=None,
-    environment=None,
-):
-    """Validate all policy-relevant arguments once, before server construction."""
-    # SGLang consumes --config before constructing ServerArgs; it is not a field.
-    if config_file is not None:
-        raise ValueError("MemT does not support --config merging")
-    from sglang.srt.memory.runtime.features import (
-        validate_graphs,
-        validate_overlap,
-        validate_query_chunks,
-    )
-    from sglang.srt.memory.runtime.query_coalescing import config_from_env
-
-    validate_graphs(args)
-    validate_overlap(args)
-    validate_query_chunks(args)
-    if config_from_env() is not None:
-        _validate_query_coalescing_layout(args, model)
-        if args.enable_prefill_delayer:
+class Validation:
+    @staticmethod
+    def validate_model_config(config):
+        """Return the MemT family and validated memory configuration."""
+        model = memt_model(config)
+        if model == "memt-nano":
+            from sglang.srt.models.memt.qwen.config import parse_memory_config
+        elif model == "memt-flash":
+            from sglang.srt.models.memt.deepseek.config import parse_memory_config
+        elif model == "memt-pro":
+            from sglang.srt.models.memt.nemotron.config import parse_memory_config
+        else:
             raise ValueError(
-                "Query coalescing cannot be combined with native prefill delay"
+                "Only MemT-1.0-Nano, MemT-1.0-Flash and MemT-1.0-Pro configs are supported"
             )
-    for name, expected in REQUIRED_SERVER_VALUES.items():
-        if getattr(args, name) != expected:
-            raise ValueError(f"MemT requires {name}={expected!r}")
-    for name, supported in SUPPORTED_SERVER_VALUES.items():
-        if getattr(args, name) not in supported:
-            raise ValueError(f"MemT requires {name} in {supported!r}")
-    for name in DISALLOWED_SERVER_FLAGS:
-        if getattr(args, name):
-            raise ValueError(f"MemT does not support {name}")
-    for name, supported in MODEL_SERVER_VALUES[model].items():
-        if getattr(args, name) not in supported:
-            raise ValueError(f"{model} requires {name} in {supported!r}")
-    if model == "memt-flash" and args.tp_size != args.dp_size:
-        raise ValueError(
-            "MemT-1.0-Flash requires attention TP=1 (DP attention with tp_size == dp_size)"
+        return model, parse_memory_config(config)
+
+    @staticmethod
+    def validate_runtime_config(config, override, capacity_overrides):
+        if not isinstance(override, Mapping) or set(override) - {"memt_runtime"}:
+            raise ValueError(
+                "Model structure must come from config.json; only memt_runtime may be overridden"
+            )
+        declared = config.get("memt_runtime", {})
+        updated = override.get("memt_runtime", {})
+        if not isinstance(declared, Mapping) or not isinstance(updated, Mapping):
+            raise ValueError("memt_runtime must be an object")
+        runtime = {**asdict(RuntimeConfig()), **declared, **updated}
+        runtime.update(
+            {name: value for name, value in capacity_overrides.items() if value is not None}
         )
-    minimum_prefill = chunk_tokens
-    if args.max_prefill_tokens < minimum_prefill:
-        raise ValueError(f"max_prefill_tokens must be at least {minimum_prefill}")
-    declared_override = json.loads(args.json_model_override_args or "{}")
-    if set(declared_override) - {"memt_runtime"}:
-        raise ValueError(
-            "Model structure must come from config.json; only memt_runtime may be overridden"
-        )
-    if (
-        "memt_runtime" in declared_override
-        and declared_override["memt_runtime"] != runtime
+        return asdict(RuntimeConfig.from_hf_config({"memt_runtime": runtime}))
+
+    @staticmethod
+    def _validate_query_coalescing_layout(args, model):
+        """Coalescing layouts: hard limits plus the validated Flash MoE split.
+
+        Nano: the TP leader broadcasts each decision on the attention-TP group, which
+        needs no DP attention (already enforced for Nano) and works for any TP size.
+        Flash: the DP path all-reduces one row per DP rank on the world group, so it
+        needs DP attention with attention TP1 (tp == dp) and DP >= 2. ep == tp is
+        not required by coalescing itself; it is kept so coalescing is only offered
+        on the MoE split that was validated, not on ep != tp layouts.
+        """
+        tp, dp, ep = args.tp_size, args.dp_size, args.ep_size
+        if model == "memt-nano":
+            return
+        if not (args.enable_dp_attention and dp >= 2 and tp == dp and ep == tp):
+            raise ValueError(
+                "Query coalescing requires DP attention with attention TP1 "
+                f"(tp == dp == ep, dp >= 2); got tp={tp}, dp={dp}, ep={ep}"
+            )
+
+    @staticmethod
+    def validate_server_args(
+        args,
+        model,
+        *,
+        chunk_tokens,
+        runtime,
+        config_file=None,
+        environment=None,
     ):
-        raise ValueError("Engine overrides differ from the validated runtime config")
-    environment = os.environ if environment is None else environment
-    if model == "memt-pro":
-        for key, expected in (
-            ("SGLANG_MAMBA_SSM_DTYPE", "float32"),
-            ("SGLANG_MAMBA_CONV_DTYPE", "bfloat16"),
+        """Validate all policy-relevant arguments once, before server construction."""
+        # SGLang consumes --config before constructing ServerArgs; it is not a field.
+        if config_file is not None:
+            raise ValueError("MemT does not support --config merging")
+        from sglang.srt.memory.runtime.features import (
+            validate_graphs,
+            validate_overlap,
+            validate_query_chunks,
+        )
+        from sglang.srt.memory.runtime.query_coalescing import config_from_env
+
+        validate_graphs(args)
+        validate_overlap(args)
+        validate_query_chunks(args)
+        if config_from_env() is not None:
+            _validate_query_coalescing_layout(args, model)
+            if args.enable_prefill_delayer:
+                raise ValueError(
+                    "Query coalescing cannot be combined with native prefill delay"
+                )
+        for name, expected in REQUIRED_SERVER_VALUES.items():
+            if getattr(args, name) != expected:
+                raise ValueError(f"MemT requires {name}={expected!r}")
+        for name, supported in SUPPORTED_SERVER_VALUES.items():
+            if getattr(args, name) not in supported:
+                raise ValueError(f"MemT requires {name} in {supported!r}")
+        for name in DISALLOWED_SERVER_FLAGS:
+            if getattr(args, name):
+                raise ValueError(f"MemT does not support {name}")
+        for name, supported in MODEL_SERVER_VALUES[model].items():
+            if getattr(args, name) not in supported:
+                raise ValueError(f"{model} requires {name} in {supported!r}")
+        if model == "memt-flash" and args.tp_size != args.dp_size:
+            raise ValueError(
+                "MemT-1.0-Flash requires attention TP=1 (DP attention with tp_size == dp_size)"
+            )
+        minimum_prefill = chunk_tokens
+        if args.max_prefill_tokens < minimum_prefill:
+            raise ValueError(f"max_prefill_tokens must be at least {minimum_prefill}")
+        declared_override = json.loads(args.json_model_override_args or "{}")
+        if set(declared_override) - {"memt_runtime"}:
+            raise ValueError(
+                "Model structure must come from config.json; only memt_runtime may be overridden"
+            )
+        if (
+            "memt_runtime" in declared_override
+            and declared_override["memt_runtime"] != runtime
         ):
-            if environment.get(key, expected) != expected:
-                raise ValueError(f"Pro requires {key}={expected}")
-    if environment.get("SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES", "0").lower() not in (
-        "0",
-        "false",
-        "",
-    ):
-        raise ValueError("SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES must be disabled")
+            raise ValueError("Engine overrides differ from the validated runtime config")
+        environment = os.environ if environment is None else environment
+        if model == "memt-pro":
+            for key, expected in (
+                ("SGLANG_MAMBA_SSM_DTYPE", "float32"),
+                ("SGLANG_MAMBA_CONV_DTYPE", "bfloat16"),
+            ):
+                if environment.get(key, expected) != expected:
+                    raise ValueError(f"Pro requires {key}={expected}")
+        if environment.get("SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES", "0").lower() not in (
+            "0",
+            "false",
+            "",
+        ):
+            raise ValueError("SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES must be disabled")
+
+_validate_query_coalescing_layout = Validation._validate_query_coalescing_layout
+validate_model_config = Validation.validate_model_config
+validate_runtime_config = Validation.validate_runtime_config
+validate_server_args = Validation.validate_server_args
+
+
+
+
+
+
+

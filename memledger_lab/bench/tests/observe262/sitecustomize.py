@@ -8,12 +8,14 @@ if os.environ.get('MEMT_TRACE262'):
         def exec_module(self,module):
             self.loader.exec_module(module)
             if module.__name__.endswith('.admission'):
-                from trace262 import attach
+                from trace262 import Trace262
+                attach = Trace262.attach
                 attach(module,Path(os.environ['MEMT_TRACE262']))
                 return
             loop=module.Scheduler.event_loop_normal
             def observe(s,*args,**kwargs):
-                from trace262 import install
+                from trace262 import Trace262
+                install = Trace262.install
                 install(s,Path(os.environ['MEMT_TRACE262']))
                 return loop(s,*args,**kwargs)
             module.Scheduler.event_loop_normal=observe

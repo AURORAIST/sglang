@@ -230,7 +230,13 @@ def emit_memory_state(
     try:
         layer = min(pool.storage) if plan.samples else None
         for sample in plan.samples:
-            slot = int(worker_sessions.requests[sample.request.rid].slot)
+            record = worker_sessions.requests[sample.request.rid]
+            if getattr(record.lease, "empty", None) is not None:
+                event(location, "[DEBUG] logical empty read",
+                      {"rid": sample.request.rid, "session": sample.request.session,
+                       "slot": None, "decode": sample.decode}, run_id=run_id)
+                continue
+            slot = int(record.slot)
             state = (
                 pool.storage[layer][slot]
                 .detach()

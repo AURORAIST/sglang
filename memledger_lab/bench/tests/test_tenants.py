@@ -13,10 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 
-import params
-import report
-import tenants
-import workload
+import pipeline as params
+from pipeline import Params
+from report import Report as report
+from pipeline import Tenants
+from workload import Workload as workload
+
+tenants = Tenants
 
 
 def document():
@@ -35,7 +38,7 @@ def lanes_from_params(profile):
         ("deferred", deferred),
     ):
         for tenant in range(count):
-            for slot in range(params.sessions_for(profile, group)):
+            for slot in range(Params.sessions_for(profile, group)):
                 yield {
                     "group": group,
                     "tenant": f"{group}-{tenant:02}",
@@ -51,26 +54,27 @@ def test_config_agrees_with_the_parameter_table():
 def test_the_agreed_numbers_are_frozen():
     """The numbers the experiments were designed on, pinned on purpose.
 
-    ``check_consistency`` only catches a constant re-hardcoded in ``params.py``:
+    ``check_consistency`` only catches a constant re-hardcoded in ``pipeline.py``:
     after phase 2 both sides read the config, so it cannot notice a config edit.
     Freezing the values here makes every lane, weight and arrival rate change a
     deliberate, reviewed decision instead of a silent one.
     """
-    assert tenants.profiles() == ("small", "main", "multi40", "contend", "tiers")
+    assert tenants.profiles() == ("small", "main", "multi40", "contend", "tiers", "mixed_freq")
     assert {
         name: tuple(layout.lanes[group] for group in tenants.GROUPS)
         for name, layout in tenants.table().profiles.items()
     } == {
         "small": (2, 1, 1, 1),
         "main": (12, 0, 8, 4),
-        "multi40": (24, 0, 16, 0),
+        "multi40": (12, 12, 16, 0),
         "contend": (4, 0, 4, 0),
         "tiers": (8, 8, 8, 0),
+        "mixed_freq": (24, 0, 8, 0),
     }
     assert {
         name: layout.samples_per_wave
         for name, layout in tenants.table().profiles.items()
-    } == {"main": 40, "multi40": 40, "contend": 8, "tiers": 40, "small": 6}
+    } == {"main": 40, "multi40": 40, "contend": 8, "tiers": 40, "small": 6, "mixed_freq": 32}
     table_groups = tenants.groups()
     assert {name: group.sessions for name, group in table_groups.items()} == {
         "quiet": 1,

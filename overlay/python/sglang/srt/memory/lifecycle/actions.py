@@ -4,20 +4,26 @@ from ..resource.batch_capacity import begin_claim
 from ..runtime.worker_sessions import WorkerSessions
 
 
-def begin_batch(manager, writers):
-    """Validate all writer identities before L1 checks the physical peak."""
-    seen = {}
-    claims = []
-    for session, instance, tx in writers:
-        claim = begin_claim(manager, session, instance, tx)
-        key = (session, instance)
-        if key in seen:
-            if seen[key] != tx:
-                raise SessionError("Competing transactions on one session instance")
-            continue
-        seen[key] = tx
-        claims.append(claim)
-    return tuple(claims)
+
+class Actions:
+    @staticmethod
+    def begin_batch(manager, writers):
+        """Validate all writer identities before L1 checks the physical peak."""
+        seen = {}
+        claims = []
+        for session, instance, tx in writers:
+            claim = begin_claim(manager, session, instance, tx)
+            key = (session, instance)
+            if key in seen:
+                if seen[key] != tx:
+                    raise SessionError("Competing transactions on one session instance")
+                continue
+            seen[key] = tx
+            claims.append(claim)
+        return tuple(claims)
+
+begin_batch = Actions.begin_batch
+
 
 
 class GuardedSessions(WorkerSessions):
@@ -57,8 +63,8 @@ class GuardedSessions(WorkerSessions):
         if record.complete and tx.pending_forward == rid:
             tx.pending_forward = None
 
-    def validate_publish(self, session, transaction):
-        tx = super().validate_publish(session, transaction)
+    def validate_publish(self, session, transaction, *, current_version=None):
+        tx = super().validate_publish(session, transaction, current_version=current_version)
         if tx.payload or tx.pending_forward is not None:
             raise SessionError("Buffered writes not confirmed; finish the forward or abort")
         return tx

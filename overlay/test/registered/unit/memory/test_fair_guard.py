@@ -16,7 +16,8 @@ import pytest
 
 from sglang.srt.memory.params import Params
 from sglang.srt.memory.scheduler.fair_guard import FairGuard
-from sglang.srt.memory.system import build_fair_guard
+from sglang.srt.memory.system import System
+build_fair_guard = System.build_fair_guard
 
 
 class Req:

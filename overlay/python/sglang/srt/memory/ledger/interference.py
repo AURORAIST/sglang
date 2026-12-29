@@ -15,22 +15,28 @@ from sglang.srt.memory.ledger.access_stack import AccessStack
 from .impact import Impact
 
 
-def quotas(gpu_slots, weights, tenants):
-    """Weighted integer slot quotas with the simulator's one-slot floor."""
-    names = sorted(set(tenants) | set(weights))
-    if not names:
-        return {}
-    if gpu_slots < 1:
-        raise ValueError("gpu_slots must be positive")
-    total = sum(weights.get(name, 1.0) for name in names)
-    shares = {name: gpu_slots * weights.get(name, 1.0) / total for name in names}
-    result = {name: max(1, int(share)) for name, share in shares.items()}
-    while sum(result.values()) > gpu_slots:
-        name = max(result, key=lambda key: (result[key] - shares[key], key))
-        if result[name] <= 1:
-            break
-        result[name] -= 1
-    return result
+
+class Interference:
+    @staticmethod
+    def quotas(gpu_slots, weights, tenants):
+        """Weighted integer slot quotas with the simulator's one-slot floor."""
+        names = sorted(set(tenants) | set(weights))
+        if not names:
+            return {}
+        if gpu_slots < 1:
+            raise ValueError("gpu_slots must be positive")
+        total = sum(weights.get(name, 1.0) for name in names)
+        shares = {name: gpu_slots * weights.get(name, 1.0) / total for name in names}
+        result = {name: max(1, int(share)) for name, share in shares.items()}
+        while sum(result.values()) > gpu_slots:
+            name = max(result, key=lambda key: (result[key] - shares[key], key))
+            if result[name] <= 1:
+                break
+            result[name] -= 1
+        return result
+
+quotas = Interference.quotas
+
 
 
 class OnlineInterference:

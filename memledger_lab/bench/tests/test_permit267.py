@@ -1,5 +1,8 @@
 import asyncio,unittest
-from permit267 import Gate,decision,K
+from permit267 import Permit267
+Gate = Permit267.Gate
+decision = Permit267.decision
+K = Permit267.K
 class Tests(unittest.IsolatedAsyncioTestCase):
     def test_limits(self):
         self.assertEqual(decision({}),'allow')

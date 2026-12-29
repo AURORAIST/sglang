@@ -1,7 +1,11 @@
 """Joint decision boundary tests, CPU only."""
 import pytest
 from types import SimpleNamespace as N
-from joint_visible250 import project,transition,decision,ROUND
+from joint_visible250 import JointVisible250
+project = JointVisible250.project
+transition = JointVisible250.transition
+decision = JointVisible250.decision
+ROUND = JointVisible250.ROUND
 
 def request(s='q',n=65,commit=False):
     return N(sid=s,n=n,version=1,commit=commit)

@@ -91,96 +91,135 @@ class MemTMetrics:
         )
 
 
-def metrics():
-    """The instruments of this process, or ``None`` when they are unavailable.
 
-    A missing prometheus_client must not change placement behaviour, so every
-    caller treats ``None`` as "nothing to report".
-    """
-    global _METRICS
-    if _METRICS is None:
-        try:
-            _METRICS = MemTMetrics()
-        except ImportError:  # pragma: no cover - depends on the deployment
-            logger.warning("prometheus_client is unavailable; MemT metrics disabled")
-            _METRICS = False
-    return _METRICS or None
+class Metrics:
+    @staticmethod
+    def metrics():
+        """The instruments of this process, or ``None`` when they are unavailable.
+
+        A missing prometheus_client must not change placement behaviour, so every
+        caller treats ``None`` as "nothing to report".
+        """
+        global _METRICS
+        if _METRICS is None:
+            try:
+                _METRICS = MemTMetrics()
+            except ImportError:  # pragma: no cover - depends on the deployment
+                logger.warning("prometheus_client is unavailable; MemT metrics disabled")
+                _METRICS = False
+        return _METRICS or None
+
+    @staticmethod
+    def observe_placement(published, host_slots):
+        handler = metrics()
+        if handler is None:
+            return
+        handler.published.set(published)
+        handler.host_slots.set(host_slots)
+
+    @staticmethod
+    def observe_publish():
+        handler = metrics()
+        if handler is not None:
+            handler.publishes.inc()
+
+    @staticmethod
+    def observe_eviction(result):
+        handler = metrics()
+        if handler is not None:
+            handler.evictions.labels(result=result).inc()
+
+    @staticmethod
+    def observe_migration(direction, nbytes, seconds):
+        handler = metrics()
+        if handler is None:
+            return
+        handler.migration_bytes.labels(direction=direction).inc(max(nbytes, 0))
+        handler.migration_seconds.labels(direction=direction).observe(max(seconds, 0.0))
+
+    @staticmethod
+    def observe_migration_failure(direction):
+        handler = metrics()
+        if handler is not None:
+            handler.migration_failures.labels(direction=direction).inc()
+
+    @staticmethod
+    def observe_request(operation, outcome):
+        handler = metrics()
+        if handler is not None:
+            handler.requests.labels(operation=operation, outcome=outcome).inc()
+
+    @staticmethod
+    def observe_tokens(kind, count):
+        handler = metrics()
+        if handler is not None and count:
+            handler.tokens.labels(kind=kind).inc(max(int(count), 0))
+
+    @staticmethod
+    def observe_cache(hit):
+        handler = metrics()
+        if handler is not None:
+            handler.cache_lookups.labels(result="hit" if hit else "miss").inc()
+
+    @staticmethod
+    def observe_kv_reset():
+        handler = metrics()
+        if handler is not None:
+            handler.kv_resets.inc()
+
+    @staticmethod
+    def observe_ledger(kind, failed=False):
+        handler = metrics()
+        if handler is None:
+            return
+        handler.ledger_events.labels(kind=kind).inc()
+        if failed:
+            handler.ledger_failures.inc()
+
+    @staticmethod
+    def observe_publish_stages(stages):
+        handler = metrics()
+        if handler is None:
+            return
+        for stage, milliseconds in (stages or {}).items():
+            if not isinstance(milliseconds, (int, float)):
+                continue
+            handler.publish_stage_seconds.labels(stage=stage).observe(
+                max(float(milliseconds), 0.0) / 1000.0
+            )
+
+metrics = Metrics.metrics
+observe_cache = Metrics.observe_cache
+observe_eviction = Metrics.observe_eviction
+observe_kv_reset = Metrics.observe_kv_reset
+observe_ledger = Metrics.observe_ledger
+observe_migration = Metrics.observe_migration
+observe_migration_failure = Metrics.observe_migration_failure
+observe_placement = Metrics.observe_placement
+observe_publish = Metrics.observe_publish
+observe_publish_stages = Metrics.observe_publish_stages
+observe_request = Metrics.observe_request
+observe_tokens = Metrics.observe_tokens
 
 
-def observe_placement(published, host_slots):
-    handler = metrics()
-    if handler is None:
-        return
-    handler.published.set(published)
-    handler.host_slots.set(host_slots)
 
 
-def observe_publish():
-    handler = metrics()
-    if handler is not None:
-        handler.publishes.inc()
 
 
-def observe_eviction(result):
-    handler = metrics()
-    if handler is not None:
-        handler.evictions.labels(result=result).inc()
 
 
-def observe_migration(direction, nbytes, seconds):
-    handler = metrics()
-    if handler is None:
-        return
-    handler.migration_bytes.labels(direction=direction).inc(max(nbytes, 0))
-    handler.migration_seconds.labels(direction=direction).observe(max(seconds, 0.0))
 
 
-def observe_migration_failure(direction):
-    handler = metrics()
-    if handler is not None:
-        handler.migration_failures.labels(direction=direction).inc()
 
 
-def observe_request(operation, outcome):
-    handler = metrics()
-    if handler is not None:
-        handler.requests.labels(operation=operation, outcome=outcome).inc()
 
 
-def observe_tokens(kind, count):
-    handler = metrics()
-    if handler is not None and count:
-        handler.tokens.labels(kind=kind).inc(max(int(count), 0))
 
 
-def observe_cache(hit):
-    handler = metrics()
-    if handler is not None:
-        handler.cache_lookups.labels(result="hit" if hit else "miss").inc()
 
 
-def observe_kv_reset():
-    handler = metrics()
-    if handler is not None:
-        handler.kv_resets.inc()
 
 
-def observe_ledger(kind, failed=False):
-    handler = metrics()
-    if handler is None:
-        return
-    handler.ledger_events.labels(kind=kind).inc()
-    if failed:
-        handler.ledger_failures.inc()
 
 
-def observe_publish_stages(stages):
-    handler = metrics()
-    if handler is None:
-        return
-    for stage, milliseconds in (stages or {}).items():
-        if not isinstance(milliseconds, (int, float)):
-            continue
-        handler.publish_stage_seconds.labels(stage=stage).observe(
-            max(float(milliseconds), 0.0) / 1000.0
-        )
+

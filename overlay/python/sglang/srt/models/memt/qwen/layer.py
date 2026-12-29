@@ -23,7 +23,8 @@ class MemTRMSNormGated(nn.Module):
         self.output_gate_softcap_limit = float(output_gate_softcap_limit)
 
     def forward(self, hidden_states, gate):
-        from sglang.srt.memory.runtime.features import enabled
+        from sglang.srt.memory.runtime.features import Features
+        enabled = Features.enabled
 
         if enabled("NANO_COMPILE"):
             from .ops.compiled_tensor_ops import resolve_gated_rms_norm

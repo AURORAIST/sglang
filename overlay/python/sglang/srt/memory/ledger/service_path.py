@@ -5,10 +5,6 @@ from math import isfinite
 from sglang.srt.memory.resource.admission import Free, Need, assess
 
 
-def seconds(*values):
-    if any(isinstance(x, bool) or not isinstance(x, (int, float))
-           or not isfinite(x) or x < 0 for x in values):
-        raise ValueError("expected finite nonnegative seconds")
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +23,39 @@ class Service:
     @property
     def total(self):
         return self.compute + self.publish + self.transfer + self.decision
+
+class ServicePath:
+    @staticmethod
+    def seconds(*values):
+        if any(isinstance(x, bool) or not isinstance(x, (int, float))
+               or not isfinite(x) or x < 0 for x in values):
+            raise ValueError("expected finite nonnegative seconds")
+
+    @staticmethod
+    def project(free: Free, need: Need, service: Service | None, *,
+                remaining, following=0., victim=None, write=False, unavailable=False):
+        """Remaining budget already deducts elapsed time, including past waits."""
+        check = assess(free, need, victim=victim, write=write, unavailable=unavailable)
+        if check.status != "fits":
+            return Opportunity(check.status, None)
+        if service is None or remaining is None or following is None:
+            return Opportunity("unknown", None)
+        seconds(following)
+        if isinstance(remaining, bool) or not isfinite(remaining):
+            raise ValueError("invalid remaining deadline")
+        slack = remaining - service.total - following
+        return Opportunity("fit" if slack >= -1e-9 else "late", slack)
+
+    @staticmethod
+    def query_loss(ttft, gap, first_limit, gap_limit):
+        """One request can lose the joint SLO once. Inputs share one unit."""
+        seconds(ttft, gap, first_limit, gap_limit)
+        return int(ttft > first_limit or gap > gap_limit)
+
+project = ServicePath.project
+query_loss = ServicePath.query_loss
+seconds = ServicePath.seconds
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,23 +93,6 @@ class Opportunity:
         return self.reason == "fit"
 
 
-def project(free: Free, need: Need, service: Service | None, *,
-            remaining, following=0., victim=None, write=False, unavailable=False):
-    """Remaining budget already deducts elapsed time, including past waits."""
-    check = assess(free, need, victim=victim, write=write, unavailable=unavailable)
-    if check.status != "fits":
-        return Opportunity(check.status, None)
-    if service is None or remaining is None or following is None:
-        return Opportunity("unknown", None)
-    seconds(following)
-    if isinstance(remaining, bool) or not isfinite(remaining):
-        raise ValueError("invalid remaining deadline")
-    slack = remaining - service.total - following
-    return Opportunity("fit" if slack >= -1e-9 else "late", slack)
 
 
-def query_loss(ttft, gap, first_limit, gap_limit):
-    """One request can lose the joint SLO once. Inputs share one unit."""
-    seconds(ttft, gap, first_limit, gap_limit)
-    return int(ttft > first_limit or gap > gap_limit)
 

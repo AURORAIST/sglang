@@ -1,6 +1,9 @@
 """Run with the project's Python on CPU. No scheduler imports."""
 import math, unittest
-from stream_window252 import Offer, Stream, choose
+from stream_window252 import StreamWindow252
+Offer = StreamWindow252.Offer
+Stream = StreamWindow252.Stream
+choose = StreamWindow252.choose
 
 class Boundary(unittest.TestCase):
     def decide(self,ages=(0,),due=None,e=96,d=10,limit=120,wait=0,ok=True,**kwargs):
@@ -54,7 +57,9 @@ class Boundary(unittest.TestCase):
         q=[Offer(900,None),Offer(990,1095)]
         self.assertEqual(choose(1000,s,q,95,10,120),choose(1000,s[::-1],q[::-1],95,10,120))
 
-from finish252 import Progress, finish
+from finish252 import Finish252
+Progress = Finish252.Progress
+finish = Finish252.finish
 class Horizon(unittest.TestCase):
     def test_unfinishable_and_exact_boundary(self):
         a=[Offer(0,None)]

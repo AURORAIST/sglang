@@ -13,20 +13,26 @@ from sglang.srt.memory.protocol import (
 )
 
 
-def state_bytes_per_session(layer_shapes: Mapping[int, tuple[int, ...]]) -> int:
-    """Validate model-provided state geometry and count its FP32 storage."""
-    if not layer_shapes or any(
-        type(layer) is not int
-        or layer < 0
-        or not isinstance(shape, (tuple, list))
-        or not shape
-        or any(type(size) is not int or size < 1 for size in shape)
-        for layer, shape in layer_shapes.items()
-    ):
-        raise ValueError(
-            "Each memory layer requires a nonnegative ID and positive state shape"
-        )
-    return sum(prod(shape) * torch.float32.itemsize for shape in layer_shapes.values())
+
+class State:
+    @staticmethod
+    def state_bytes_per_session(layer_shapes: Mapping[int, tuple[int, ...]]) -> int:
+        """Validate model-provided state geometry and count its FP32 storage."""
+        if not layer_shapes or any(
+            type(layer) is not int
+            or layer < 0
+            or not isinstance(shape, (tuple, list))
+            or not shape
+            or any(type(size) is not int or size < 1 for size in shape)
+            for layer, shape in layer_shapes.items()
+        ):
+            raise ValueError(
+                "Each memory layer requires a nonnegative ID and positive state shape"
+            )
+        return sum(prod(shape) * torch.float32.itemsize for shape in layer_shapes.values())
+
+state_bytes_per_session = State.state_bytes_per_session
+
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,7 @@ class StatePool:
         max_inflight_commits_per_rank: int,
         device: torch.device | str,
         max_gpu_published_slots: int | None = None,
+        published_budget: int | None = None,
     ):
         if any(
             type(size) is not int or size < 1
@@ -69,6 +76,14 @@ class StatePool:
             or not 1 <= self.max_published <= self.max_sessions
         ):
             raise ValueError("Invalid MemT GPU Published slot limit")
+        self.published_budget = (
+            self.max_published if published_budget is None else published_budget
+        )
+        if (
+            type(self.published_budget) is not int
+            or not 1 <= self.published_budget <= self.max_published
+        ):
+            raise ValueError("Invalid MemT published working-set budget")
         # One published slot per session and one candidate slot per transaction.
         count = self.max_published + self.max_commits
         self.storage = self._make_storage(count, layer_shapes, device)
@@ -81,6 +96,97 @@ class StatePool:
         self._allocated: dict[int, SlotHandle] = {}
         self._leases: dict[SlotHandle, int] = {}
         self._free = list(reversed(range(count)))
+        self._peak_allocated_slots = 0
+        self._peak_published_slots = 0
+        self._peak_candidate_slots = 0
+        self._peak_active_lease_refs = 0
+        self._published_refusals = 0
+        self._state_refusals = 0
+        self._current_allocated_slots = 0
+        self._current_published_slots = 0
+        self._current_candidate_slots = 0
+        self._current_active_lease_refs = 0
+        self._observe()
+
+    def _observe(self):
+        allocated = list(self._allocated.values())
+        self._current_allocated_slots = len(allocated)
+        self._current_published_slots = sum(
+            1 for handle in allocated if handle.role == "published"
+        )
+        self._current_candidate_slots = sum(
+            1 for handle in allocated if handle.role == "candidate"
+        )
+        self._current_active_lease_refs = sum(self._leases.values())
+        self._peak_allocated_slots = max(
+            self._peak_allocated_slots, self._current_allocated_slots
+        )
+        self._peak_published_slots = max(
+            self._peak_published_slots, self._current_published_slots
+        )
+        self._peak_candidate_slots = max(
+            self._peak_candidate_slots, self._current_candidate_slots
+        )
+        self._peak_active_lease_refs = max(
+            self._peak_active_lease_refs, self._current_active_lease_refs
+        )
+
+    def set_published_budget(self, slots):
+        """Adjust the operating published working-set budget, not the pool size."""
+        if type(slots) is not int or not 1 <= slots <= self.max_published:
+            raise ValueError(
+                f"published budget must be in [1, {self.max_published}]"
+            )
+        old = self.published_budget
+        self.published_budget = slots
+        self._observe()
+        return {
+            "old_budget_slots": old,
+            "budget_slots": slots,
+            "provisioned_slots": self.max_published,
+        }
+
+    def observation_snapshot(self) -> dict:
+        candidate_capacity = self.max_commits
+        published_capacity = self.max_published
+        budget_capacity = self.published_budget
+        return {
+            "peak_allocated_slots": self._peak_allocated_slots,
+            "peak_published_slots": self._peak_published_slots,
+            "peak_candidate_slots": self._peak_candidate_slots,
+            "peak_active_lease_refs": self._peak_active_lease_refs,
+            "allocated_slots": self._current_allocated_slots,
+            "published_slots": self._current_published_slots,
+            "candidate_slots": self._current_candidate_slots,
+            "active_lease_refs": self._current_active_lease_refs,
+            "active_sessions": len(self.sessions),
+            "free_slots": len(self._free),
+            "published_capacity_slots": published_capacity,
+            "published_budget_slots": budget_capacity,
+            "candidate_capacity_slots": candidate_capacity,
+            "published_peak_occupancy": (
+                round(self._peak_published_slots / published_capacity, 4)
+                if published_capacity
+                else 0.0
+            ),
+            "published_budget_occupancy": (
+                round(self._current_published_slots / budget_capacity, 4)
+                if budget_capacity
+                else 0.0
+            ),
+            "candidate_peak_occupancy": (
+                round(self._peak_candidate_slots / candidate_capacity, 4)
+                if candidate_capacity
+                else 0.0
+            ),
+            "candidate_occupancy": (
+                round(self._current_candidate_slots / candidate_capacity, 4)
+                if candidate_capacity
+                else 0.0
+            ),
+            "published_refusals": self._published_refusals,
+            "state_refusals": self._state_refusals,
+        }
 
     def _make_storage(self, count, shapes, device):
         return {
@@ -112,6 +218,7 @@ class StatePool:
             "free_slots": len(self._free),
             "published_allocated": published_allocated,
             "published_bound": published_bound,
+            "published_budget": self.published_budget,
             "candidate_allocated": sum(1 for h in allocated if h.role == "candidate"),
             "deferred_slots": published_allocated - published_bound,
             "active_lease_refs": sum(self._leases.values()),
@@ -121,8 +228,7 @@ class StatePool:
     def has_published_capacity(self):
         return (
             bool(self._free)
-            and sum(value.role == "published" for value in self._allocated.values())
-            < self.max_published
+            and self._current_published_slots < self.published_budget
         )
 
     def allocate(self, owner, role, transaction=None):
@@ -131,8 +237,10 @@ class StatePool:
         ):
             raise ValueError("Invalid MemT slot role or transaction")
         if role == "published" and not self.has_published_capacity():
+            self._published_refusals += 1
             raise PublishedCapacityError("No free MemT Published GPU slot")
         if not self._free:
+            self._state_refusals += 1
             raise CapacityError("No free MemT state slot")
         slot = self._free.pop()
         self._generations[slot] += 1
@@ -140,6 +248,7 @@ class StatePool:
             self._identity, slot, self._generations[slot], owner, role, transaction
         )
         self._allocated[slot] = handle
+        self._observe()
         return handle
 
     def validate(self, handle, *, owner=None, role=None, transaction=None):
@@ -163,6 +272,7 @@ class StatePool:
     def pin(self, handle):
         self.validate(handle)
         self._leases[handle] = self._leases.get(handle, 0) + 1
+        self._observe()
 
     def unpin(self, handle):
         count = self._leases[handle]
@@ -170,6 +280,7 @@ class StatePool:
             del self._leases[handle]
         else:
             self._leases[handle] = count - 1
+        self._observe()
 
     def require_idle(self, handle):
         self.validate(handle)
@@ -185,6 +296,7 @@ class StatePool:
             torch.cuda.current_stream(device).synchronize()
         del self._allocated[handle.slot]
         self._free.append(handle.slot)
+        self._observe()
 
     def bind_published(self, session, handle, *, previous=None):
         self.validate(handle, owner=session, role="published")
@@ -211,6 +323,7 @@ class StatePool:
         )
         self._allocated[candidate.slot] = promoted
         self.sessions[session] = candidate.slot
+        self._observe()
         return promoted
 
     def ensure(self, session: str, *, source: str | None = None) -> None:

@@ -41,7 +41,7 @@ run_arm() {
     shift
     start_server "$OUT/logs/$label.log" "$@"
     echo "[e5] running client: $label"
-    "$PY" python/shadow_e5_lab.py --url "$URL" --label "$label" --out "$OUT/$label" \
+    "$PY" python/shadow_lab.py e5 --url "$URL" --label "$label" --out "$OUT/$label" \
         --model "$MODEL" --sessions 3 --turns 40 --windows 0,400,1200
 }
 

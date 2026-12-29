@@ -1026,6 +1026,7 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
+        self.memt_continuation_conflict = False
         if (self.prefill_delayer_single_pass is not None) and (
             not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
                 local_prefillable=True,
@@ -1172,6 +1173,9 @@ class PrefillAdder:
                 # strands its remaining tokens, or trips the caller's
                 # `assert self.chunked_req is None`. Queue it for its own step.
                 if has_chunked_req or self.new_chunked_req is not None:
+                    # Refuses only this candidate. All other OTHER reasons
+                    # still end the scan. Do not acquire or release any slot.
+                    self.memt_continuation_conflict = True
                     return AddReqResult.OTHER
                 # Make sure at least one page is available
                 trunc_len = chunk_tokens_limit // self.page_size * self.page_size

@@ -7,7 +7,9 @@ from test_service223 import req,run,policy
 from sglang.srt.memory.params import Params
 from sglang.srt.memory.slo import ttft_budget_ms
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"python"))
-from objective import good, resolve_contract
+from workload import Objective
+good = Objective.good
+resolve_contract = Objective.resolve_contract
 
 
 def schedule(name="slack_fit",gap=100.):
@@ -91,10 +93,28 @@ def test_server_contract_and_legacy_regrade():
     assert a.slo_profile=="fixed" and a.slo_gap_ms==55.
 
 
+def test_disabled_contract_rejects_explicit_budgets(monkeypatch):
+    import pytest
+    monkeypatch.setenv("MEMT_VDQ","1")
+    for name in ("OBJECTIVE","SLO_PROFILE","TTFT_MS","GAP_MS"):
+        monkeypatch.delenv("MEMT_VDQ_"+name,raising=False)
+    assert Params.from_env().objective=="slack_fit"
+    monkeypatch.setenv("MEMT_VDQ_SLO_PROFILE","off")
+    params=Params.from_env()
+    monkeypatch.setenv("MEMT_VDQ_OBJECTIVE","tail")  # archived config
+    assert (params.objective,params.slo_profile,params.ttft_ms,params.gap_ms)==("tail","off",None,None)
+    for key,v in (("TTFT_MS","120"),("GAP_MS","55"),("GAP_MS","0"),("SLO_PROFILE","fixed"),("SLO_PROFILE","length")):
+        with monkeypatch.context() as ctx:
+            ctx.setenv("MEMT_VDQ_"+key,v)
+            with pytest.raises(ValueError,match="thresholds|budgets"):
+                Params.from_env()
+
+
 def test_profile_roundtrip(monkeypatch):
-    for name in ("MEMT_VDQ_SLO_PROFILE","MEMT_VDQ_OBJECTIVE","MEMT_VDQ_GAP_MS"):
+    for name in ("MEMT_VDQ_SLO_PROFILE","MEMT_VDQ_OBJECTIVE","MEMT_VDQ_GAP_MS","MEMT_VDQ_TTFT_MS"):
         monkeypatch.delenv(name,raising=False)
     monkeypatch.setenv("MEMT_VDQ","1")
+    monkeypatch.setenv("MEMT_VDQ_OBJECTIVE","slack_fit")
     params=Params.from_env()
     assert (params.objective,params.slo_profile,params.gap_ms)==("slack_fit","length",120.)
     monkeypatch.setenv("MEMT_VDQ_OBJECTIVE","slo_first")
@@ -106,7 +126,8 @@ def test_profile_roundtrip(monkeypatch):
 
 
 def test_missing_queries_and_report_use_declared_tier():
-    from report import slo_metrics
+    from report import Report
+    slo_metrics = Report.slo_metrics
     x=dict(op="query",ok=True,input_tokens=1024,ttft_ms=210.,output_tokens=2,gaps_ms=[90.])
     assert slo_metrics([x],1.,120.,100.,planned=2,profile="length")["slo_attainment_rate"]==.5
     assert slo_metrics([x],1.,120.,55.)["slo_attaining_queries"]==0

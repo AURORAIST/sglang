@@ -1,7 +1,9 @@
 import unittest
 from types import SimpleNamespace as NS
-from guard255 import plan
-from fairness255 import distribution
+from guard255 import Guard255
+plan = Guard255.plan
+from fairness255 import Fairness255
+distribution = Fairness255.distribution
 
 class Verify(unittest.TestCase):
     def test_scale(self):

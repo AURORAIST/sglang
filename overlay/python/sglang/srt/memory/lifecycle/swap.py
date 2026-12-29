@@ -102,77 +102,89 @@ class SwapPlan:
         }
 
 
-def conversion_policy(*, unified_memory: bool) -> tuple[Conversion, ...]:
-    """没有统一内存池时，释放 Mem 并不会让 KV 变多，因此不声明换算。
 
-    这是对物理事实的显式编码：默认配置下 ``plan_pressure`` 只会在池内腾挪，
-    不会假装 ``mem -> kv`` 的字节可以互换。
-    """
-    if not unified_memory:
-        return ()
-    return (Conversion(PoolKind.MEM, PoolKind.KV, 1.0),)
+class Swap:
+    @staticmethod
+    def conversion_policy(*, unified_memory: bool) -> tuple[Conversion, ...]:
+        """没有统一内存池时，释放 Mem 并不会让 KV 变多，因此不声明换算。
 
+        这是对物理事实的显式编码：默认配置下 ``plan_pressure`` 只会在池内腾挪，
+        不会假装 ``mem -> kv`` 的字节可以互换。
+        """
+        if not unified_memory:
+            return ()
+        return (Conversion(PoolKind.MEM, PoolKind.KV, 1.0),)
 
-def _options(
-    pressure: PoolKind,
-    candidates: Iterable[Candidate],
-    conversions: dict[PoolKind, Conversion],
-) -> list[tuple[tuple[int, float, int, str], SwapAction]]:
-    options: list[tuple[tuple[int, float, int, str], SwapAction]] = []
-    for candidate in candidates:
-        if candidate.pool == pressure:
-            target_bytes = candidate.bytes
-            via = None
-        else:
-            conversion = conversions.get(candidate.pool)
-            if conversion is None or candidate.mode is not MoveMode.SWAP:
-                continue
-            target_bytes = max(1, int(candidate.bytes * conversion.ratio))
-            via = candidate.pool
-        action = SwapAction(
-            session=candidate.session,
-            tenant=candidate.tenant,
-            pool=candidate.pool,
-            bytes=target_bytes,
-            cost_ns=candidate.cost_ns,
-            mode=candidate.mode,
-            via=via,
-            destructive=candidate.mode is MoveMode.NONE,
+    @staticmethod
+    def _options(
+        pressure: PoolKind,
+        candidates: Iterable[Candidate],
+        conversions: dict[PoolKind, Conversion],
+    ) -> list[tuple[tuple[int, float, int, str], SwapAction]]:
+        options: list[tuple[tuple[int, float, int, str], SwapAction]] = []
+        for candidate in candidates:
+            if candidate.pool == pressure:
+                target_bytes = candidate.bytes
+                via = None
+            else:
+                conversion = conversions.get(candidate.pool)
+                if conversion is None or candidate.mode is not MoveMode.SWAP:
+                    continue
+                target_bytes = max(1, int(candidate.bytes * conversion.ratio))
+                via = candidate.pool
+            action = SwapAction(
+                session=candidate.session,
+                tenant=candidate.tenant,
+                pool=candidate.pool,
+                bytes=target_bytes,
+                cost_ns=candidate.cost_ns,
+                mode=candidate.mode,
+                via=via,
+                destructive=candidate.mode is MoveMode.NONE,
+            )
+            key = (
+                MOVE_RANK[candidate.mode],
+                candidate.rank,
+                candidate.cost_ns / target_bytes,
+                -candidate.idle_ns,
+                candidate.session,
+            )
+            options.append((key, action))
+        options.sort(key=lambda item: item[0])
+        return options
+
+    @staticmethod
+    def plan_pressure(
+        *,
+        pressure: PoolKind,
+        need_bytes: int,
+        candidates: Sequence[Candidate],
+        conversions: Sequence[Conversion] = (),
+    ) -> SwapPlan:
+        """给出满足 ``need_bytes`` 的最小动作序列；凑不够时如实返回缺口。"""
+        if need_bytes <= 0:
+            return SwapPlan(actions=(), freed_bytes=0, shortfall_bytes=0)
+
+        conversion_map = {item.from_pool: item for item in conversions}
+        actions: list[SwapAction] = []
+        freed = 0
+        for _, action in _options(pressure, candidates, conversion_map):
+            if freed >= need_bytes:
+                break
+            actions.append(action)
+            freed += action.bytes
+
+        return SwapPlan(
+            actions=tuple(actions),
+            freed_bytes=freed,
+            shortfall_bytes=max(0, need_bytes - freed),
         )
-        key = (
-            MOVE_RANK[candidate.mode],
-            candidate.rank,
-            candidate.cost_ns / target_bytes,
-            -candidate.idle_ns,
-            candidate.session,
-        )
-        options.append((key, action))
-    options.sort(key=lambda item: item[0])
-    return options
+
+_options = Swap._options
+conversion_policy = Swap.conversion_policy
+plan_pressure = Swap.plan_pressure
 
 
-def plan_pressure(
-    *,
-    pressure: PoolKind,
-    need_bytes: int,
-    candidates: Sequence[Candidate],
-    conversions: Sequence[Conversion] = (),
-) -> SwapPlan:
-    """给出满足 ``need_bytes`` 的最小动作序列；凑不够时如实返回缺口。"""
-    if need_bytes <= 0:
-        return SwapPlan(actions=(), freed_bytes=0, shortfall_bytes=0)
 
-    conversion_map = {item.from_pool: item for item in conversions}
-    actions: list[SwapAction] = []
-    freed = 0
-    for _, action in _options(pressure, candidates, conversion_map):
-        if freed >= need_bytes:
-            break
-        actions.append(action)
-        freed += action.bytes
 
-    return SwapPlan(
-        actions=tuple(actions),
-        freed_bytes=freed,
-        shortfall_bytes=max(0, need_bytes - freed),
-    )
+

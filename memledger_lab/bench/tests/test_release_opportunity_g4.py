@@ -1,5 +1,7 @@
 """Unit checks for the release-edge experiment; no allocator or GPU initialization."""
-from release_opportunity_g4 import guard,qualify
+from release_opportunity_g4 import ReleaseOpportunityG4
+guard = ReleaseOpportunityG4.guard
+qualify = ReleaseOpportunityG4.qualify
 import pytest
 
 

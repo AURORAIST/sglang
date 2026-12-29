@@ -47,25 +47,44 @@ PREFIX = "memt-control-v1:"
 logger = logging.getLogger(__name__)
 
 
-def _query_read_tokens(scheduler, request) -> int:
-    """Token mass a query actually read: the prefix its slot already held.
 
-    A query RID carries no length, so billing ``request.length or 0`` charged
-    every cache hit with zero tokens. The ledger could then count hits but never
-    price one, which is exactly the value a shadow warm-up is supposed to earn.
-    """
-    if request.length:
-        return request.length
-    try:
-        return int(kv_status(scheduler, request.session).get("cached_tokens") or 0)
-    except SessionError:
-        return 0
+class Control:
+    @staticmethod
+    def _query_read_tokens(scheduler, request) -> int:
+        """Token mass a query actually read: the prefix its slot already held.
+
+        A query RID carries no length, so billing ``request.length or 0`` charged
+        every cache hit with zero tokens. The ledger could then count hits but never
+        price one, which is exactly the value a shadow warm-up is supposed to earn.
+        """
+        if request.length:
+            return request.length
+        try:
+            return int(kv_status(scheduler, request.session).get("cached_tokens") or 0)
+        except SessionError:
+            return 0
+
+    @staticmethod
+    def worker_control(scheduler, envelope):
+        worker = WorkerControl(scheduler)
+        worker._decoupled = bool(
+            getattr(scheduler, "_memt_decoupled_control", False)
+        )
+        return worker.dispatch(envelope)
+
+_query_read_tokens = Control._query_read_tokens
+worker_control = Control.worker_control
+
 
 # Actions that change which sessions hold a GPU slot, so the placement gauges
 # are re-read after them.
 PLACEMENT_ACTIONS = frozenset(
     {"create", "close", "publish", "evict", "restore", "ensure_gpu", "make_gpu_room"}
 )
+# Auto restore and victim eviction run inside coordinated begin/prepare, so
+# those actions can also change placement even though the envelope names are
+# not migration verbs.
+RESIDENCY_ACTIONS = PLACEMENT_ACTIONS | {"prepare", "begin"}
 
 
 class ControlChannel:
@@ -132,6 +151,7 @@ class WorkerControl:
         self.scheduler = scheduler
         self.runtime = scheduler.tp_worker.model_runner.model.memt_runtime
         self.sessions = self.runtime.worker_sessions
+        self._residency_seen = {}
         if self.sessions.residency is None:
             capacity = host_capacity_bytes()
             if capacity:
@@ -171,7 +191,10 @@ class WorkerControl:
             raise SessionError("Native KV reopen required; retry original action or close")
 
     def dispatch(self, envelope):
+        decoupled = getattr(self, "_decoupled", False)
         handlers = {
+            "set_budget": "_set_budget",
+            "set_eviction_hints": "_set_eviction_hints",
             "create": "_create",
             "begin": "_begin",
             "prepare": "_prepare",
@@ -217,10 +240,28 @@ class WorkerControl:
             sid = envelope["session"]
             if rows[0][0] != self.scheduler.memory.published.get(sid, 0):
                 raise SessionError("VDQ plan has a stale or unpublished base")
-        result = getattr(self, handlers[action])(envelope)
+        if action == "begin":
+            result = self._begin(envelope)
+        elif action == "prepare":
+            result = self._prepare(envelope)
+        else:
+            result = getattr(self, handlers[action])(envelope)
         if action == "prepare" and getattr(policy, "planner", None) is not None:
             if getattr(getattr(self.scheduler,"ps",None),"attn_tp_rank",0)==0:
-                policy.planner.prepared_at(envelope["request_id"], start_ns / 1e9)
+                policy.planner.prepared_at(
+                    envelope["request_id"], start_ns / 1e9,
+                    enqueued_ns=envelope.get("enqueued_ns"),
+                )
+                admission = envelope.get("admission")
+                if isinstance(admission, dict):
+                    try:
+                        policy.planner.note_admission(
+                            envelope.get("request_id"),
+                            session=envelope.get("session"),
+                            info=admission,
+                        )
+                    except Exception:  # noqa: BLE001 - telemetry never decides a result
+                        logger.warning("MemT admission telemetry failed", exc_info=True)
         if getattr(getattr(policy, "params", None), "multi_version", False):
             sid = envelope.get("session")
             if action in ("publish", "abort", "close", "reset", "import", "create"):
@@ -251,6 +292,11 @@ class WorkerControl:
             self._account(action, envelope)
         except Exception:  # noqa: BLE001 - accounting never decides a result
             logger.warning("MemT accounting failed for action %s", action, exc_info=True)
+        terminal = getattr(self.scheduler, "terminal_delivery", None)
+        if terminal is not None and action in ("fence", "status"):
+            if action == "fence" and getattr(terminal, "inline_retirement", False):
+                self._include_retirement(envelope, result, terminal)
+            terminal.control_done(envelope, result, time.monotonic_ns())
         return result
 
     def _account(self, action, envelope):
@@ -284,7 +330,8 @@ class WorkerControl:
         elif action == "close":
             # The lifecycle ended: retire the account instead of observing it,
             # or /memt/stats keeps listing a session that no longer exists.
-            stats.release(session)
+            stats.release(session, tenant_id=tenant, instance=instance)
+            self._residency_seen.pop(session, None)
             stats.drop_session(session)
             return
         else:
@@ -337,9 +384,27 @@ class WorkerControl:
             record_cache_eviction(
                 getattr(self.scheduler, "cost_tracker", None), session, reason="evict"
             )
-        if action in PLACEMENT_ACTIONS:
+        if action in RESIDENCY_ACTIONS:
             self._observe_placement()
-            self._observe_residency(stats, session, tenant, instance)
+            self._sync_residency(stats)
+
+    def _set_budget(self, envelope):
+        pool = getattr(self.sessions, "pool", None)
+        setter = getattr(pool, "set_published_budget", None)
+        if not callable(setter):
+            raise ValueError("MemT state pool does not support published budget")
+        return setter(envelope.get("slots"))
+
+    def _set_eviction_hints(self, envelope):
+        residency = getattr(self.sessions, "residency", None)
+        eviction = getattr(residency, "eviction", None)
+        policy = getattr(eviction, "policy", None)
+        setter = getattr(policy, "set_hints", None)
+        if not callable(setter):
+            raise ValueError(
+                "MemT eviction policy does not support adaptive hints"
+            )
+        return setter(envelope.get("hints") or {})
 
     def _credit_publish_slot(self, stats, session, tenant):
         """只有发布槽确实满额时，publish 才算“占到别人腾出的槽”。
@@ -351,7 +416,11 @@ class WorkerControl:
         if pool is None:
             return
         occupied = len(getattr(pool, "sessions", {}) or {})
-        capacity = int(getattr(pool, "max_published", 0) or 0)
+        capacity = int(
+            getattr(pool, "published_budget", None)
+            or getattr(pool, "max_published", 0)
+            or 0
+        )
         if capacity and occupied >= capacity:
             stats.transfers.take(session=session, tenant=tenant or "")
 
@@ -366,7 +435,9 @@ class WorkerControl:
             return
         stats.transfers.release(
             session=session,
-            tenant=stats.tenant_of.get(session, ""),
+            tenant=stats.tenant_of.get(
+                session, stats.retired_tenant.get(session, "")
+            ),
             bytes=0,
             cost_ns=0,
             pool=PoolKind.KV,
@@ -466,19 +537,8 @@ class WorkerControl:
                 instance=instance,
             )
 
-    def _observe_residency(self, stats, session, tenant, instance):
-        """Close the residency interval of this session at a placement change.
-
-        A slot's tensors have a fixed size, so the bytes a session holds only
-        change when it is placed somewhere. Integrating here keeps a
-        conversation's byte-seconds exact without walking every session on the
-        forward path.
-        """
+    def _record_place(self, stats, session, tenant, instance, resident, parked):
         pool = self.sessions.pool
-        try:
-            resident = pool.published(session) is not None
-        except (SessionError, KeyError):
-            return
         # ``nbytes`` covers every slot in the pool; one session holds one slot.
         slots = pool.max_published + pool.max_commits
         slot_bytes = (pool.nbytes // slots) if slots else 0
@@ -503,7 +563,6 @@ class WorkerControl:
         )
         residency = self.sessions.residency
         host = residency.host if residency is not None else None
-        parked = residency is not None and session in residency.cold
         stats.record_residency(
             session,
             "host",
@@ -511,6 +570,35 @@ class WorkerControl:
             tenant_id=tenant,
             instance=instance,
         )
+
+    def _sync_residency(self, stats):
+        """Close changed residency intervals for every session on the worker.
+
+        A slot's bytes only change when placement changes. Coordinated
+        begin/prepare can restore the acting session or evict victims inside
+        their handler, so watching only the acting session would leave those
+        transitions unbilled; reconciling the small active session set against
+        the last recorded placement keeps byte-seconds exact.
+        """
+        pool = self.sessions.pool
+        residency = self.sessions.residency
+        cold = set(getattr(residency, "cold", {}) or ())
+        active = set(getattr(self.sessions, "instances", {}) or ()) | set(pool.sessions) | cold
+        for session in sorted(active):
+            try:
+                resident = pool.published(session) is not None
+            except (SessionError, KeyError):
+                resident = False
+            parked = session in cold
+            if self._residency_seen.get(session) == (resident, parked):
+                continue
+            tenant = stats.tenant_of.get(session) or stats.retired_tenant.get(session) or ""
+            instance = (
+                getattr(self.sessions, "instances", {}).get(session)
+                or stats.instance_of.get(session)
+            )
+            self._record_place(stats, session, tenant, instance, resident, parked)
+            self._residency_seen[session] = (resident, parked)
 
     def _observe_placement(self):
         pool = self.sessions.pool
@@ -538,13 +626,25 @@ class WorkerControl:
             self.runtime.kv_sessions.add(session)
 
     def _begin(self, envelope):
+        decoupled = getattr(self, "_decoupled", False)
         session = envelope["session"]
         transaction = envelope["transaction"]
+        memory = getattr(self.scheduler, "memory", None)
+        base_version = (
+            memory.get_published_version(session)
+            if memory is not None and hasattr(memory, "get_published_version")
+            else None
+        )
         return self._with_gpu_capacity(
-            envelope, lambda: self.sessions.begin(session, transaction)
+            envelope,
+            lambda: self.sessions.begin(
+                session, transaction, base_version=base_version
+            ),
+            decoupled=decoupled,
         )
 
     def _prepare(self, envelope):
+        decoupled = getattr(self, "_decoupled", False)
         request = MemoryRequest.from_rid(envelope["request_id"])
         if request.operation != "shadow":
             # Foreground work always wins over a speculative candidate prefill.
@@ -559,14 +659,16 @@ class WorkerControl:
                 memory.before_native_prepare(request)
         return self._with_gpu_capacity(
             envelope,
-            lambda: self.sessions.prepare(
+            lambda **options: self.sessions.prepare(
                 envelope["request_id"],
                 envelope.get("transaction"),
+                **options,
                 receipt=envelope.get("receipt"),
                 # Carried only by a commit segment whose forward is the
                 # publish's: it names the tokens that segment contributes.
                 payload=envelope.get("input_ids"),
             ),
+            decoupled=decoupled,
         )
 
     def _retire_shadow_requests(self, session):
@@ -589,7 +691,7 @@ class WorkerControl:
         for rid, record in rids:
             self._retire(record.request.session, rid)
 
-    def _with_gpu_capacity(self, envelope, operation):
+    def _with_gpu_capacity(self, envelope, operation, *, decoupled=False):
         if not coordinated_admission(envelope):
             return operation()
 
@@ -609,7 +711,10 @@ class WorkerControl:
         begin = envelope["action"] == "begin"
         stream = getattr(self.scheduler, "forward_stream", None)
 
+        empty_read = None
+
         def inspect():
+            nonlocal empty_read
             self.sessions.require(session, instance)
             placement = residency.admission_state(session)
             if begin:
@@ -620,8 +725,13 @@ class WorkerControl:
                     raise ValueError("Coordinated prepare requires the addressed Query")
                 if self.sessions.has_active_request(session):
                     raise SessionError("Session has an active request")
-                needed = True
-            if stream is not None:
+                empty_read = self.sessions.empty_reads.prove(
+                    self.sessions, self.scheduler, session, instance, placement
+                )
+                needed = empty_read is None
+            # A decoupled CPU-only admission must not wait for an in-flight
+            # forward; the caller already proved it needs no slot transfer.
+            if stream is not None and not decoupled:
                 stream.synchronize()
             return needed, placement, self.sessions.pool.has_published_capacity()
 
@@ -630,21 +740,29 @@ class WorkerControl:
         if any(vote[:2] != (needed, placement) for vote in votes):
             raise MigrationPending("TP ranks disagree on MemT admission preconditions")
         if needed and placement == "dram_resident":
+            if decoupled:
+                raise MigrationPending(
+                    "Decoupled admission requires a GPU-resident session"
+                )
             self._run_migration(
                 {**envelope, "action": "ensure_gpu"}, admission_id, None
             )
         elif (
             needed and placement == "unallocated" and not all(vote[2] for vote in votes)
         ):
+            if decoupled:
+                raise PublishedCapacityError("No free MemT Published GPU slot")
             residency.make_gpu_room(
                 self.scheduler, session, admission_id, instance=instance
             )
 
         def admit():
             try:
+                if empty_read is not None:
+                    return operation(empty_read=empty_read)
                 return operation()
             finally:
-                if stream is not None:
+                if stream is not None and not decoupled:
                     try:
                         stream.synchronize()
                     except RuntimeError as error:
@@ -668,7 +786,7 @@ class WorkerControl:
         except MigrationPending:
             raise
         except (SessionError, ValueError):
-            if needed:
+            if needed or empty_read is not None:
                 residency._vote(self.scheduler, undo_admission, pending=True)
             raise
 
@@ -693,6 +811,32 @@ class WorkerControl:
         if stream is not None and ids:
             stream.synchronize()
         self.sessions.finalize_release(ids)
+
+    def _include_retirement(self, envelope, result, terminal):
+        """Observe native KV after a completed worker fence, before the next batch.
+
+        A failed or ambiguous observation leaves the usual separate status poll.
+        No release, counter mutation or client-visible acknowledgement is guessed.
+        """
+        sid = envelope["session"]
+        pending = terminal.pending.get(sid)
+        if (not pending or envelope.get("outcome") != "completed" or not isinstance(result,dict)
+                or sid not in self.runtime.kv_sessions or sid in getattr(self.sessions,"pending_kv_reopen",{})
+                or not envelope.get("instance") or not envelope.get("request_id")
+                or pending[:2] != (envelope["request_id"], envelope["instance"])
+                or self.sessions.instances.get(sid) != envelope["instance"]):
+            return
+        try:
+            observed = self._status(envelope)
+        except SessionError:
+            # A normal status read will recheck identity and surface a real error.
+            return
+        kv = observed.get("kv") if isinstance(observed, dict) else None
+        if isinstance(kv,dict) and kv.get("inflight") is False and not kv.get("history_lost"):
+            result["native_retirement"] = {
+                "instance": envelope["instance"], "request_id": envelope["request_id"],
+                "session": sid, "kv": kv,
+            }
 
     def _fence(self, envelope):
         self.sessions.require(envelope["session"])
@@ -789,13 +933,27 @@ class WorkerControl:
             if self.sessions.has_active_request(session):
                 raise SessionError("Fence completed requests before publishing")
             lap("active_check")
+            current_version = (
+                memory.get_published_version(session)
+                if memory is not None and hasattr(memory, "get_published_version")
+                else None
+            )
             if session in self.runtime.kv_sessions:
-                # Reject invalid receipts and pinned generations before native close.
-                self.sessions.validate_publish(session, envelope["transaction"])
+                # Reject stale bases, invalid receipts and pinned generations
+                # before native close.
+                self.sessions.validate_publish(
+                    session,
+                    envelope["transaction"],
+                    current_version=current_version,
+                )
                 self._reset_native(envelope)
                 kv_reset = True
             lap("reset_kv")
-            self.sessions.publish(session, envelope["transaction"])
+            self.sessions.publish(
+                session,
+                envelope["transaction"],
+                current_version=current_version,
+            )
             lap("publish")
             if memory_read is not None:
                 self.sessions.set_memory_read(session, memory_read)
@@ -881,6 +1039,19 @@ class WorkerControl:
         """
         from sglang.srt.memory.runtime import features
 
+        # Validate a proposed runtime change before altering either live limit.
+        sched = self.scheduler
+        vdq = getattr(sched, "vdq", None)
+        align = getattr(sched, "truncation_align_size", None)
+        if align is not None and vdq is not None and vdq.planner.execution_window is not None:
+            tile = envelope.get("prefill_tile")
+            chunk = envelope.get("chunked_prefill_size")
+            features.tail_alignment(
+                align, backend=sched.server_args.attention_backend, explicit=True,
+                tile=features.prefill_tile() if tile is None else int(tile),
+                page=sched.page_size, window=vdq.planner.execution_window is not None,
+                chunk=sched.chunked_prefill_size if chunk is None else int(chunk),
+            )
         updated = {}
         tile = envelope.get("prefill_tile")
         if tile is not None:
@@ -897,6 +1068,12 @@ class WorkerControl:
         if chunk is not None:
             self.scheduler.chunked_prefill_size = int(chunk)
             updated["chunked_prefill_size"] = int(chunk)
+        shrink = envelope.get("continuation_shrink")
+        if shrink is not None:
+            if type(shrink) is not bool and shrink not in (0, 1):
+                raise ValueError("continuation_shrink must be a bool")
+            features.set_runtime("continuation_shrink", 1 if shrink else 0)
+            updated["continuation_shrink"] = bool(shrink)
         # Re-validate tile/chunk relationship after any change.
         current_tile = features.prefill_tile()
         current_chunk = getattr(self.scheduler, "chunked_prefill_size", None)
@@ -910,6 +1087,7 @@ class WorkerControl:
             "prefill_tile": current_tile,
             "query_chunks": features.enabled("QUERY_CHUNKS"),
             "chunked_prefill_size": current_chunk,
+            "continuation_shrink": features.continuation_shrink(),
             "updated": updated,
         }
 
@@ -1064,5 +1242,3 @@ class WorkerControl:
         }
 
 
-def worker_control(scheduler, envelope):
-    return WorkerControl(scheduler).dispatch(envelope)

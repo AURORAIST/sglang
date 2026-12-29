@@ -1,5 +1,10 @@
 import unittest
-from policy264 import Action, CostVector, Eligibility, choose, exact_eligibility
+from policy264 import Policy264
+Action = Policy264.Action
+CostVector = Policy264.CostVector
+Eligibility = Policy264.Eligibility
+choose = Policy264.choose
+exact_eligibility = Policy264.exact_eligibility
 
 
 class Policy(unittest.TestCase):

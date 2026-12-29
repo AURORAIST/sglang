@@ -1,6 +1,11 @@
 import unittest,math
-from action253 import Running,Head,Plan,decide
-from replay_window253 import price
+from action253 import Action253
+Running = Action253.Running
+Head = Action253.Head
+Plan = Action253.Plan
+decide = Action253.decide
+from replay_window253 import ReplayWindow253
+price = ReplayWindow253.price
 
 class Action(unittest.TestCase):
     def setUp(self):

@@ -1,6 +1,11 @@
 from types import SimpleNamespace as NS
 import pytest
-from closed230 import Closed,Limits,size,pages,preflight
+from closed230 import Closed230
+Closed = Closed230.Closed
+Limits = Closed230.Limits
+size = Closed230.size
+pages = Closed230.pages
+preflight = Closed230.preflight
 
 def item(commit=False):
     return NS(rid='c' if commit else 'q',commit=commit,n=17,tenant='a',arrival=0.,output_ids=[0]*62)

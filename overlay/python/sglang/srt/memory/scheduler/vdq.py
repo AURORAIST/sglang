@@ -18,19 +18,24 @@ callable too, which keeps this file free of SGLang internals.
 from __future__ import annotations
 
 import time
+from math import isfinite
 
 from sglang.srt.memory.ledger.cost import (
     COMMIT,
     DECODE,
+    MIXED,
     PREFILL,
+    PUBLISH,
+    QUERY,
     RESTORE,
     WRITEBACK,
     ActionCost,
-    key_of,
+    ActionKey,
 )
 from sglang.srt.memory.ledger.pricing import default_migration_cost
 from sglang.srt.memory.memkv.ledger import TenantLedger
 from sglang.srt.memory.params import Params
+from sglang.srt.memory.scheduler.fairness import TenantFairnessController
 
 
 class VdqScheduler:
@@ -69,6 +74,12 @@ class VdqScheduler:
             },
             alpha=params.alpha,
             clip=params.clip,
+            short_tokens=params.short_tokens,
+            adaptive=params.adaptive_cost,
+            noise_target=params.cost_noise_target,
+            change_threshold=params.cost_change_threshold,
+            change_samples=params.cost_change_samples,
+            error_beta=params.cost_error_beta,
         )
         self.ledger = TenantLedger(halflife_s=params.ledger_halflife_ms / 1000.0)
         # The process-wide transfer price the migration funnel corrects, so an
@@ -94,32 +105,64 @@ class VdqScheduler:
         self.cost_plan = {}
         self.resource_time = {}
         self.prev_slots = {}
+        self.prev_raw_slots = {}
         self.slot_stamp = None
         self.vetoes = self.started = 0
         self.last_quote_counts = {}
+        self.fairness = (
+            TenantFairnessController(params) if params.fair_scheduling else None
+        )
+        self.fairness_admitted = 0
+        self.fairness_deferred = 0
+        self.fairness_forced = 0
+        self.fairness_deferrals: dict[str, int] = {}
         from sglang.srt.memory.scheduler.service_plan import ServicePlanner
         self.planner = ServicePlanner(self)
 
     def attach(self, guard):
         self.guard = guard
         guard.ledger = self.ledger
+        if self.fairness is not None:
+            guard.fairness = self.fairness
+            guard._shared_fairness = True
 
     def settle_resources(self, now, slots, capacity, transfers):
         # Integrate the previous sample, never charge new owners retroactively.
         dt = 0. if self.slot_stamp is None else max(0., now - self.slot_stamp)
-        for name, items in (("mem", self.prev_slots), ("writeback", transfers)):
+        for name, items in (
+            ("mem", self.prev_slots),
+            ("slot_s", self.prev_raw_slots),
+            ("writeback", transfers),
+        ):
             for tenant, value in items.items():
-                seconds = value * dt if name == "mem" else value
+                seconds = value * dt if name in ("mem", "slot_s") else value
                 if seconds > 0:
-                    totals = self.resource_time.setdefault(tenant, {"mem":0., "writeback":0.})
-                    totals[name] += seconds
+                    totals = self.resource_time.setdefault(
+                        tenant, {"mem": 0., "writeback": 0., "slot_s": 0.}
+                    )
+                    totals[name] = totals.get(name, 0.) + seconds
                     self.planner.record(tenant, name, seconds)
-                    self.ledger.charge(tenant, seconds, now)
-        self.prev_slots = {k:v/max(1, capacity) for k,v in slots.items()}
+                    if self.fairness is not None:
+                        if name == "slot_s":
+                            self.fairness.note_resource(
+                                tenant, "gpu_slot_s", seconds, now
+                            )
+                        elif name == "writeback":
+                            self.fairness.note_resource(
+                                tenant, "writeback_s", seconds, now
+                            )
+                    if name != "slot_s":
+                        # slot_s is a reporting-only raw unit. The fairness
+                        # ledger keeps billing the normalized slot share.
+                        self.ledger.charge(tenant, seconds, now)
+        self.prev_slots = {k: v / max(1, capacity) for k, v in slots.items()}
+        self.prev_raw_slots = {k: float(v) for k, v in slots.items()}
         self.slot_stamp = now
 
     def record_start(self, req):
         self.started += 1
+        if self.fairness_deferrals:
+            self.fairness_deferrals.pop(self.tenant(req), None)
         if self.guard is not None:
             self.guard._serve(self.tenant(req))
 
@@ -206,17 +249,42 @@ class VdqScheduler:
         """
         return self._service_cost(req, detailed=False)
 
+    def action_tokens(self, req) -> int:
+        """Proposed work only. Prefix matching and native admission may change it."""
+        span = getattr(req, "extend_range", None)
+        try:
+            start = int(getattr(span, "start"))
+            end = int(getattr(span, "end"))
+            current = end - start
+        except (TypeError, ValueError, AttributeError):
+            current = 0
+        if current <= 0:
+            full = getattr(req, "full_untruncated_fill_ids", None)
+            prefix = getattr(req, "prefix_indices", None)
+            try:
+                current = len(full) - len(prefix)
+            except (TypeError, AttributeError):
+                current = 0
+        if current <= 0:
+            current = len(getattr(req, "origin_input_ids", ()) or ())
+        limit = getattr(req, "chunk_tokens_limit", None)
+        if isinstance(limit, int) and limit > 0:
+            current = min(current, limit)
+        return max(1, int(current))
+
     def service_path(self, req):
         """Read the same prediction as admission, without adding a second fee."""
         return self._service_cost(req, detailed=True)
 
+
     def _service_cost(self, req, *, detailed):
+        # Preserve the calibrated policy. Per-action spans are audited separately.
         tokens = len(getattr(req, "origin_input_ids", ()) or ())
         commit = self.is_commit(req)
         compute = self.actions.predict(
-            key_of(COMMIT if commit else PREFILL, tokens, self.params.short_tokens)
+            ActionKey.batch(COMMIT if commit else QUERY, tokens=tokens)
         )
-        publish = self.actions.predict("cp") if commit else 0.
+        publish = self.actions.predict(ActionKey(PUBLISH)) if commit else 0.
         quote = self.quotes.get(req.rid)
         if quote is not None:
             transfer, write = quote["seconds"], 0.
@@ -240,11 +308,11 @@ class VdqScheduler:
         else:
             # Prefill-only pricing, the pre-cost-aware behaviour.
             tokens = len(getattr(req, "origin_input_ids", ()) or ())
-            cost = self.actions.predict(
-                key_of(PREFILL, tokens, self.params.short_tokens)
-            )
+            cost = self.actions.predict(ActionKey.batch(QUERY, tokens=tokens))
         chain = self.params.chain_bonus_ms / 1000.0 if chained else 0.0
         start = self.arrival.get(req.rid, now)
+        if self.params.objective == "tail":
+            return start - cost
         own = start + self.params.first_ms(req) / 1000.0 - cost - chain
         return min(own, self.chain_start(req, now))
 
@@ -272,7 +340,7 @@ class VdqScheduler:
         already too late.
         """
         cost = self.predict_cost_s(req)
-        if waited + cost <= self.params.ttft_ms / 1000.0:
+        if self.params.objective == "tail" or waited + cost <= self.params.ttft_ms / 1000.0:
             return False
         return any(
             other.rid != req.rid and not self.quotes.get(other.rid, {}).get("blocked")
@@ -283,7 +351,12 @@ class VdqScheduler:
     # -- request lifecycle --------------------------------------------------
 
     def on_queued(self, req) -> None:
-        self.arrival.setdefault(req.rid, self.now())
+        now = self.now()
+        if req.rid not in self.arrival:
+            self.arrival[req.rid] = now
+            if self.fairness is not None:
+                self.fairness.note_demand(self.tenant(req), req, now)
+        self.planner.native_entry(req.rid, time.monotonic())
 
     def on_abort(self, req) -> None:
         self.planner.forget(req.rid)
@@ -311,6 +384,8 @@ class VdqScheduler:
         """
         tenant = self.tenant(req)
         now = self.now()
+        if self.fairness is not None:
+            self.fairness.refresh_if_due(now)
         if len(inflight_reqs) >= self.params.decode_width:
             self.rejected += 1
             return False
@@ -340,7 +415,30 @@ class VdqScheduler:
             g.boosted += 1
             self.admitted += 1
             return True
-        if waited >= self.params.ttft_ms / 1000.0:
+        if self.params.objective != "tail" and waited >= self.params.ttft_ms / 1000.0:
+            self.admitted += 1
+            return True
+        under = self.fairness is not None and self.fairness.is_under(tenant)
+        over = self.fairness is not None and self.fairness.is_over(tenant)
+        if under:
+            self.fairness_deferrals.pop(tenant, None)
+            self.fairness_admitted += 1
+            self.admitted += 1
+            return True
+        if over and any(
+            other.rid != req.rid
+            and self.tenant(other) != tenant
+            and self.fairness.is_under(self.tenant(other))
+            for other in waiting_reqs
+        ):
+            yielded = self.fairness_deferrals.get(tenant, 0)
+            if yielded < self.params.max_deferrals:
+                self.fairness_deferrals[tenant] = yielded + 1
+                self.rejected += 1
+                self.fairness_deferred += 1
+                return False
+            self.fairness_deferrals[tenant] = 0
+            self.fairness_forced += 1
             self.admitted += 1
             return True
         defer = self.cost_plan.get(req.rid)
@@ -369,7 +467,7 @@ class VdqScheduler:
 
     def _cost_gate(self, req, now, waiting_reqs, cheapest=None, queries=None):
         waited = now - self.arrival.get(req.rid, now)
-        if not self.params.cost_aware or waited >= self.params.ttft_ms / 1000.:
+        if self.params.objective == "tail" or not self.params.cost_aware or waited >= self.params.ttft_ms / 1000.:
             return False
         if self.guard is not None and self.guard.is_behind(self.tenant(req), now):
             return False
@@ -391,6 +489,8 @@ class VdqScheduler:
         if not queue:
             return
         now = self.now()
+        if self.fairness is not None:
+            self.fairness.refresh_if_due(now)
         sessions = [self._session(req) for req in queue]
         from collections import Counter
         counts = Counter(s for s in sessions if s is not None)
@@ -419,6 +519,18 @@ class VdqScheduler:
                 return min(own, next_due[session] - self.predict_cost_s(req))
             return own
 
+        def fairness_rank(req):
+            if self.fairness is None:
+                return 1
+            tenant = self.tenant(req)
+            if self.params.objective != "tail" and now - self.arrival.get(req.rid, now) >= self.params.ttft_ms / 1000.0:
+                return 1
+            if self.fairness.is_under(tenant):
+                return 0
+            if self.fairness.is_over(tenant):
+                return 2
+            return 1
+
         def key(req):
             # Priority scheduling, when enabled, still wins over the heuristic.
             priority = getattr(req, "priority", None)
@@ -427,6 +539,7 @@ class VdqScheduler:
                 priority if priority is not None else 0,
                 0 if self.guard is not None and self.guard.is_behind(self.tenant(req), now) else 1,
                 self.cost_plan.get(req.rid, False),
+                fairness_rank(req),
                 deadline(req),
             )
 
@@ -449,6 +562,13 @@ class VdqScheduler:
             self.deferrals = 0
             return False
         now = self.now()
+        if self.params.objective == "tail":
+            # The live path uses the planner directly. Standalone probes retain
+            # the same age order without consulting the old budget fields.
+            live_age = max((now - self.last_token.get(r.rid, self.arrival.get(r.rid, now))
+                            for r in running_reqs if not self.is_commit(r)), default=0.)
+            head_age = max((now - self.arrival.get(r.rid, now) for r in waiting_reqs), default=0.)
+            return bool(getattr(self.planner, "last_forward_was_extend", False) or live_age > head_age)
         ttft = self.params.ttft_ms / 1000.0
         if waiting_reqs:
             slack = min(
@@ -458,8 +578,7 @@ class VdqScheduler:
                 self.deferrals = 0
                 return False
         gap = self.params.gap_ms / 1000.0
-        bucket = f"d{len(running_reqs)}"
-        step = self.actions.predict(bucket if self.actions.observed.get(bucket) else "d")
+        step = self.actions.predict_decode(len(running_reqs))
         if self.params.cost_aware and waiting_reqs:
             # Consider one possible admission, without assuming the next
             # batch can delay decode for free. Keep the bounded escape above.
@@ -488,19 +607,31 @@ class VdqScheduler:
     def on_batch(self, batch, duration_s: float) -> None:
         """Calibrate the action this batch performed, then charge its tenants."""
         reqs = list(getattr(batch, "reqs", ()) or ())
-        if duration_s <= 0 or not reqs:
+        if not isfinite(duration_s) or duration_s <= 0 or not reqs:
             return
         action = self._classify(batch)
-        key = ("mixed" if action.kind == "mixed" else
-               key_of(action.kind, action.tokens, self.params.short_tokens))
+        if action.kind == "mixed":
+            key = ActionKey.batch(
+                MIXED,
+                tokens=action.tokens,
+                count=getattr(action, "count", len(reqs)),
+            )
+        elif action.kind == DECODE:
+            key = ActionKey.decode(len(reqs), tokens=action.tokens)
+        else:
+            key = ActionKey.batch(
+                COMMIT if action.kind == COMMIT else QUERY,
+                tokens=action.tokens,
+                count=getattr(action, "count", len(reqs)),
+            )
         self.actions.observe(key, duration_s)
         if action.kind != DECODE:
             self.planner.observe_extend(batch, duration_s)
-        if action.kind == DECODE:
-            # Aggregate d remains a fallback. Charge tenants only once below.
-            self.actions.observe(f"d{len(reqs)}", duration_s)
         share = duration_s / len(reqs)
         now = self.now()
+        phase = "decode" if action.kind == DECODE else "extend"
+        if self.params.objective == "tail":
+            self.planner.last_forward_was_extend = phase == "extend"
         for req in reqs:
             tokens = len(getattr(req, "origin_input_ids", ()) or ()) + len(
                 getattr(req, "output_ids", ()) or ()
@@ -513,8 +644,13 @@ class VdqScheduler:
             )
             tenant = self.tenant(req)
             self.planner.record(tenant, "compute", share)
+            self.planner.record(tenant, phase, share)
             if self.pages is None:
                 self.planner.record(tenant, "kv", hold)
+            if self.fairness is not None:
+                self.fairness.note_resource(tenant, "compute_s", share, now)
+                if self.pages is None:
+                    self.fairness.note_resource(tenant, "kv_hold_s", hold, now)
             self.ledger.charge(tenant, share + (hold if self.pages is None else 0.), now)
             self.planner.observe_output(req, now)
             if getattr(req, "finished", lambda: False)():
@@ -522,7 +658,7 @@ class VdqScheduler:
 
     def observe_publish(self, seconds: float) -> None:
         """Publish is a commit's second half; price it with its own class."""
-        self.actions.observe("cp", seconds)
+        self.actions.observe(ActionKey(PUBLISH), seconds)
 
     def snapshot(self) -> dict:
         from sglang.srt.memory.ledger.pricing import default_migration_cost
@@ -556,4 +692,12 @@ class VdqScheduler:
             # GPU vs DRAM placement of published state, owned by the tier
             # manager; the scheduler only reports it.
             report["tiers"] = self._tiers()
+        if self.fairness is not None:
+            self.fairness.refresh_if_due(self.now())
+            report["fairness"] = self.fairness.snapshot()
+            report["fairness_actions"] = {
+                "admitted": self.fairness_admitted,
+                "deferred": self.fairness_deferred,
+                "forced": self.fairness_forced,
+            }
         return report

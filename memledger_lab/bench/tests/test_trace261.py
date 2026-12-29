@@ -2,7 +2,7 @@ import unittest,sys,os,json,tempfile
 from types import SimpleNamespace as O
 from unittest.mock import patch
 from pathlib import Path
-import trace261
+from trace261 import Trace261 as trace261
 class Test(unittest.TestCase):
     def test_roles(self):
         self.assertEqual(trace261.kind("m",{"m"}),"C")

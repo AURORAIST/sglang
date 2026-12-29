@@ -1,6 +1,9 @@
 import unittest
 from types import SimpleNamespace as Obj
-from study258 import eligible,usable,consume
+from study258 import Study258
+eligible = Study258.eligible
+usable = Study258.usable
+consume = Study258.consume
 class Tests(unittest.TestCase):
     def setUp(self):
         self.s=Obj(instance='instance',active_internal='query',uncertain=False,cancelled_query=None,retain_kv=True)

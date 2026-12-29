@@ -8,275 +8,302 @@ from . import graph_stats
 from .features import enabled
 
 
-def _graph_key_value(runner, batch):
-    """The batch size native feeds its graph key; must match native exactly.
 
-    Under DP attention Flash syncs per-rank request counts and keys the graph on
-    the cross-rank maximum, not the local batch. Re-deriving it differently
-    would label buckets that no captured shape corresponds to.
-    """
-    if getattr(runner, "require_mlp_tp_gather", False):
-        counts = getattr(batch, "original_global_num_tokens_cpu", None)
-        if counts:
-            return max(counts)
-    return batch.batch_size
+class DecodeGraph:
+    @staticmethod
+    def _graph_key_value(runner, batch):
+        """The batch size native feeds its graph key; must match native exactly.
 
+        Under DP attention Flash syncs per-rank request counts and keys the graph on
+        the cross-rank maximum, not the local batch. Re-deriving it differently
+        would label buckets that no captured shape corresponds to.
+        """
+        if getattr(runner, "require_mlp_tp_gather", False):
+            counts = getattr(batch, "original_global_num_tokens_cpu", None)
+            if counts:
+                return max(counts)
+        return batch.batch_size
 
-def _decode_reasons(runner, batch):
-    """Label a native decode fallback; never decides the outcome."""
-    value = _graph_key_value(runner, batch)
-    if getattr(runner, "disable_padding", False):
+    @staticmethod
+    def _decode_reasons(runner, batch):
+        """Label a native decode fallback; never decides the outcome."""
+        value = _graph_key_value(runner, batch)
+        if getattr(runner, "disable_padding", False):
+            return ("native_veto_other",)
+        if value > getattr(runner, "max_bs", value):
+            return ("over_max_gear",)
         return ("native_veto_other",)
-    if value > getattr(runner, "max_bs", value):
-        return ("over_max_gear",)
-    return ("native_veto_other",)
 
+    @staticmethod
+    def _record(runner, batch, admitted, reasons):
+        value = _graph_key_value(runner, batch)
+        gear = None
+        if admitted:
+            # Native replays the smallest captured batch size >= the key
+            # (decode load_batch _pad_to_bucket); record that, not the raw key.
+            gear = next((bs for bs in sorted(runner.capture_bs) if bs >= value), None)
+        graph_stats.record(
+            phase="decode",
+            key=value,
+            gear=gear,
+            admitted=admitted,
+            reasons=reasons,
+        )
 
-def _record(runner, batch, admitted, reasons):
-    value = _graph_key_value(runner, batch)
-    gear = None
-    if admitted:
-        # Native replays the smallest captured batch size >= the key
-        # (decode load_batch _pad_to_bucket); record that, not the raw key.
-        gear = next((bs for bs in sorted(runner.capture_bs) if bs >= value), None)
-    graph_stats.record(
-        phase="decode",
-        key=value,
-        gear=gear,
-        admitted=admitted,
-        reasons=reasons,
-    )
+    @staticmethod
+    def install_logits_output_bridge():
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
 
-
-def install_logits_output_bridge():
-    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-    from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
-        BreakableCudaGraphBackend,
-    )
-
-    cls = BreakableCudaGraphBackend
-    if getattr(cls, "_memt_logits_bridge", False):
-        return
-    native_alloc, native_slice, native_copy = (
-        cls._alloc_full_buffer,
-        cls._slice_output,
-        cls._copy_output_to_buffer,
-    )
-    native_rows = cls._output_rows
-
-    def allocate(self, output, size):
-        if isinstance(output, LogitsProcessorOutput):
-            return replace(
-                output,
-                **{
-                    f.name: self._alloc_full_buffer(getattr(output, f.name), size)
-                    for f in fields(output)
-                },
-            )
-        return native_alloc(self, output, size)
-
-    def slice_output(self, output, count):
-        if isinstance(output, LogitsProcessorOutput):
-            return replace(
-                output,
-                **{
-                    f.name: self._slice_output(getattr(output, f.name), count)
-                    for f in fields(output)
-                },
-            )
-        return native_slice(self, output, count)
-
-    def copy_output(self, output, buffer, count):
-        if isinstance(output, LogitsProcessorOutput) and isinstance(
-            buffer, LogitsProcessorOutput
-        ):
-            for field in fields(output):
-                self._copy_output_to_buffer(
-                    getattr(output, field.name), getattr(buffer, field.name), count
-                )
+        cls = BreakableCudaGraphBackend
+        if getattr(cls, "_memt_logits_bridge", False):
             return
-        return native_copy(self, output, buffer, count)
+        native_alloc, native_slice, native_copy = (
+            cls._alloc_full_buffer,
+            cls._slice_output,
+            cls._copy_output_to_buffer,
+        )
+        native_rows = cls._output_rows
 
-    cls._alloc_full_buffer, cls._slice_output, cls._copy_output_to_buffer = (
-        allocate,
-        slice_output,
-        copy_output,
-    )
+        def allocate(self, output, size):
+            if isinstance(output, LogitsProcessorOutput):
+                return replace(
+                    output,
+                    **{
+                        f.name: self._alloc_full_buffer(getattr(output, f.name), size)
+                        for f in fields(output)
+                    },
+                )
+            return native_alloc(self, output, size)
 
-    def output_rows(self, output, cap):
-        if isinstance(output, LogitsProcessorOutput):
-            return self._output_rows(output.next_token_logits, cap)
-        return native_rows(self, output, cap)
+        def slice_output(self, output, count):
+            if isinstance(output, LogitsProcessorOutput):
+                return replace(
+                    output,
+                    **{
+                        f.name: self._slice_output(getattr(output, f.name), count)
+                        for f in fields(output)
+                    },
+                )
+            return native_slice(self, output, count)
 
-    cls._output_rows = output_rows
-    cls._memt_logits_bridge = True
+        def copy_output(self, output, buffer, count):
+            if isinstance(output, LogitsProcessorOutput) and isinstance(
+                buffer, LogitsProcessorOutput
+            ):
+                for field in fields(output):
+                    self._copy_output_to_buffer(
+                        getattr(output, field.name), getattr(buffer, field.name), count
+                    )
+                return
+            return native_copy(self, output, buffer, count)
 
+        cls._alloc_full_buffer, cls._slice_output, cls._copy_output_to_buffer = (
+            allocate,
+            slice_output,
+            copy_output,
+        )
 
-def install_decode_query_guard():
-    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
-        DecodeCudaGraphRunner,
-    )
+        def output_rows(self, output, cap):
+            if isinstance(output, LogitsProcessorOutput):
+                return self._output_rows(output.next_token_logits, cap)
+            return native_rows(self, output, cap)
 
-    original_can_run = DecodeCudaGraphRunner.can_run_graph
-    if getattr(original_can_run, "_memt_query_guard", False):
-        return
-    graph_stats.install_exit_summary()
-    original_execute = DecodeCudaGraphRunner.execute
-    original_capture = DecodeCudaGraphRunner.capture_one_shape
-    install_logits_output_bridge()
+        cls._output_rows = output_rows
+        cls._memt_logits_bridge = True
 
-    # Pro needs the native Mamba split-op context around graph capture and
-    # replay. SGLang 0.5.16 sets it for prefill but not for breakable decode;
-    # Nano/Flash expose no decode_context, so this is a no-op there.
-    def model_context(self, batch):
-        hooks = getattr(self.model_runner.model, "_memory_hooks", None)
-        context = getattr(hooks, "decode_context", None)
-        return nullcontext() if context is None else context(batch)
+    @staticmethod
+    def install_decode_query_guard():
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
 
-    @wraps(original_capture)
-    def capture(self, size, forward, *args, **kwargs):
-        @wraps(forward)
-        def scoped_forward(input_ids, positions, batch, *fargs, **fkwargs):
-            with model_context(self, batch):
-                return forward(input_ids, positions, batch, *fargs, **fkwargs)
+        original_can_run = DecodeCudaGraphRunner.can_run_graph
+        if getattr(original_can_run, "_memt_query_guard", False):
+            return
+        graph_stats.install_exit_summary()
+        original_execute = DecodeCudaGraphRunner.execute
+        original_capture = DecodeCudaGraphRunner.capture_one_shape
+        install_logits_output_bridge()
 
-        return original_capture(self, size, scoped_forward, *args, **kwargs)
+        # Pro needs the native Mamba split-op context around graph capture and
+        # replay. SGLang 0.5.16 sets it for prefill but not for breakable decode;
+        # Nano/Flash expose no decode_context, so this is a no-op there.
+        def model_context(self, batch):
+            hooks = getattr(self.model_runner.model, "_memory_hooks", None)
+            context = getattr(hooks, "decode_context", None)
+            return nullcontext() if context is None else context(batch)
 
-    @wraps(original_can_run)
-    def can_run(self, batch):
-        runtime = getattr(self.model_runner.model, "memt_runtime", None)
-        if runtime is None:
-            return original_can_run(self, batch)
-        if not query_graph_allowed(runtime, batch, "decode"):
-            _record(self, batch, False, ("memt_query_veto",))
+        @wraps(original_capture)
+        def capture(self, size, forward, *args, **kwargs):
+            @wraps(forward)
+            def scoped_forward(input_ids, positions, batch, *fargs, **fkwargs):
+                with model_context(self, batch):
+                    return forward(input_ids, positions, batch, *fargs, **fkwargs)
+
+            return original_capture(self, size, scoped_forward, *args, **kwargs)
+
+        @wraps(original_can_run)
+        def can_run(self, batch):
+            runtime = getattr(self.model_runner.model, "memt_runtime", None)
+            if runtime is None:
+                return original_can_run(self, batch)
+            if not query_graph_allowed(runtime, batch, "decode"):
+                _record(self, batch, False, ("memt_query_veto",))
+                return False
+            allowed = original_can_run(self, batch)
+            _record(self, batch, allowed, () if allowed else _decode_reasons(self, batch))
+            return allowed
+
+        @wraps(original_execute)
+        def execute(self, batch, *args, **kwargs):
+            runtime = getattr(self.model_runner.model, "memt_runtime", None)
+            if runtime is None:
+                return original_execute(self, batch, *args, **kwargs)
+            runtime.begin(batch)
+            success = False
+            try:
+                with model_context(self, batch):
+                    result = original_execute(self, batch, *args, **kwargs)
+                manager = getattr(
+                    self.model_runner.model._memory_hooks, "memory_decode_graph", None
+                )
+                if manager is not None:
+                    captured_layers = {layer for layer, _ in manager.prepared}
+                    if captured_layers != set(runtime.pool.storage):
+                        raise RuntimeError("Memory graph does not cover every memory layer")
+                    runtime._layers.update(captured_layers)
+                if self.model_runner.model._memory_hooks.pending:
+                    raise RuntimeError("Decode graph left an unconsumed memory residual")
+                success = True
+                return result
+            finally:
+                self.model_runner.model._memory_hooks.pending.clear()
+                runtime.finish(success=success)
+
+        can_run._memt_query_guard = True
+        DecodeCudaGraphRunner.can_run_graph = can_run
+        DecodeCudaGraphRunner.capture_one_shape = capture
+        DecodeCudaGraphRunner.execute = execute
+
+    @staticmethod
+    def install_dp_query_consensus():
+        """One CPU vote per Flash backbone forward; memory layers stay TP1-local."""
+        import torch
+        from sglang.srt.distributed.parallel_state import get_world_group
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        native = ModelRunner.forward
+        if getattr(native, "_memt_dp_graph_consensus", False):
+            return
+
+        @wraps(native)
+        def forward(self, batch, *args, **kwargs):
+            runtime = getattr(self.model, "memt_runtime", None)
+            if runtime is not None:
+                records = [
+                    runtime.worker_sessions.requests.get(rid) for rid in (batch.rids or [])
+                ]
+                allowed = all(
+                    r is not None and not r.complete and r.request.operation == "query"
+                    for r in records
+                )
+                allowed = allowed and getattr(batch, "_memt_graph_override", True)
+                mode = batch.forward_mode
+                # The same MIN-reduce carries "any rank decodes" and "any rank
+                # extends" as negated flags, so the Flash prefill gate can tell a
+                # mixed prefill/decode round before native MAX_LEN normalization
+                # without adding a collective.
+                vote = torch.tensor(
+                    [int(allowed), -int(mode.is_decode()), -int(mode.is_extend())],
+                    dtype=torch.int32,
+                )
+                torch.distributed.all_reduce(
+                    vote,
+                    op=torch.distributed.ReduceOp.MIN,
+                    group=get_world_group().cpu_group,
+                )
+                allowed_all, any_decode, any_extend = vote.tolist()
+                batch._memt_graph_allowed = bool(allowed_all)
+                batch._memt_dp_phase_mixed = bool(any_decode and any_extend)
+            return native(self, batch, *args, **kwargs)
+
+        forward._memt_dp_graph_consensus = True
+        ModelRunner.forward = forward
+
+    @staticmethod
+    def write_prefill_allowed(phase):
+        """Whether a write request may replay a prefill graph.
+
+        Off by default. A commit's state is what every later query trusts, so
+        admitting it to a captured forward is a correctness claim about the write
+        path, not a scheduling preference: it is opted in only for a deployment
+        whose exported state has been compared against the eager write, and only
+        for prefill (a write never decodes).
+        """
+        return phase == "prefill" and enabled("COMMIT_PREFILL_GRAPH")
+
+    @staticmethod
+    def query_graph_allowed(runtime, batch, phase):
+        """A world vote can veto a local query, never turn a local write into one."""
+        if not getattr(batch, "_memt_graph_allowed", True):
             return False
-        allowed = original_can_run(self, batch)
-        _record(self, batch, allowed, () if allowed else _decode_reasons(self, batch))
-        return allowed
-
-    @wraps(original_execute)
-    def execute(self, batch, *args, **kwargs):
-        runtime = getattr(self.model_runner.model, "memt_runtime", None)
-        if runtime is None:
-            return original_execute(self, batch, *args, **kwargs)
-        runtime.begin(batch)
-        success = False
-        try:
-            with model_context(self, batch):
-                result = original_execute(self, batch, *args, **kwargs)
-            manager = getattr(
-                self.model_runner.model._memory_hooks, "memory_decode_graph", None
+        rids = batch.rids or []
+        if not rids:
+            original_mode = (
+                getattr(batch, "_original_forward_mode", None) or batch.forward_mode
             )
-            if manager is not None:
-                captured_layers = {layer for layer, _ in manager.prepared}
-                if captured_layers != set(runtime.pool.storage):
-                    raise RuntimeError("Memory graph does not cover every memory layer")
-                runtime._layers.update(captured_layers)
-            if self.model_runner.model._memory_hooks.pending:
-                raise RuntimeError("Decode graph left an unconsumed memory residual")
-            success = True
-            return result
-        finally:
-            self.model_runner.model._memory_hooks.pending.clear()
-            runtime.finish(success=success)
-
-    can_run._memt_query_guard = True
-    DecodeCudaGraphRunner.can_run_graph = can_run
-    DecodeCudaGraphRunner.capture_one_shape = capture
-    DecodeCudaGraphRunner.execute = execute
-
-
-def install_dp_query_consensus():
-    """One CPU vote per Flash backbone forward; memory layers stay TP1-local."""
-    import torch
-    from sglang.srt.distributed.parallel_state import get_world_group
-    from sglang.srt.model_executor.model_runner import ModelRunner
-
-    native = ModelRunner.forward
-    if getattr(native, "_memt_dp_graph_consensus", False):
-        return
-
-    @wraps(native)
-    def forward(self, batch, *args, **kwargs):
-        runtime = getattr(self.model, "memt_runtime", None)
-        if runtime is not None:
-            records = [
-                runtime.worker_sessions.requests.get(rid) for rid in (batch.rids or [])
-            ]
-            allowed = all(
-                r is not None and not r.complete and r.request.operation == "query"
-                for r in records
+            return bool(
+                getattr(batch, "_memt_graph_allowed", False) and original_mode.is_idle()
             )
-            allowed = allowed and getattr(batch, "_memt_graph_override", True)
-            mode = batch.forward_mode
-            # The same MIN-reduce carries "any rank decodes" and "any rank
-            # extends" as negated flags, so the Flash prefill gate can tell a
-            # mixed prefill/decode round before native MAX_LEN normalization
-            # without adding a collective.
-            vote = torch.tensor(
-                [int(allowed), -int(mode.is_decode()), -int(mode.is_extend())],
-                dtype=torch.int32,
-            )
-            torch.distributed.all_reduce(
-                vote,
-                op=torch.distributed.ReduceOp.MIN,
-                group=get_world_group().cpu_group,
-            )
-            allowed_all, any_decode, any_extend = vote.tolist()
-            batch._memt_graph_allowed = bool(allowed_all)
-            batch._memt_dp_phase_mixed = bool(any_decode and any_extend)
-        return native(self, batch, *args, **kwargs)
-
-    forward._memt_dp_graph_consensus = True
-    ModelRunner.forward = forward
-
-
-def write_prefill_allowed(phase):
-    """Whether a write request may replay a prefill graph.
-
-    Off by default. A commit's state is what every later query trusts, so
-    admitting it to a captured forward is a correctness claim about the write
-    path, not a scheduling preference: it is opted in only for a deployment
-    whose exported state has been compared against the eager write, and only
-    for prefill (a write never decodes).
-    """
-    return phase == "prefill" and enabled("COMMIT_PREFILL_GRAPH")
-
-
-def query_graph_allowed(runtime, batch, phase):
-    """A world vote can veto a local query, never turn a local write into one."""
-    if not getattr(batch, "_memt_graph_allowed", True):
-        return False
-    rids = batch.rids or []
-    if not rids:
-        original_mode = (
-            getattr(batch, "_original_forward_mode", None) or batch.forward_mode
+        mode_ok = (
+            batch.forward_mode.is_decode()
+            if phase == "decode"
+            else batch.forward_mode.is_extend()
         )
-        return bool(
-            getattr(batch, "_memt_graph_allowed", False) and original_mode.is_idle()
+        if not mode_ok:
+            return False
+        records = [runtime.worker_sessions.requests.get(rid) for rid in rids]
+        if all(
+            record is not None
+            and not record.complete
+            and record.request.operation == "query"
+            for record in records
+        ):
+            return True
+        if not write_prefill_allowed(phase):
+            return False
+        # A forward that mixes a query with a write has no measured equivalent, so
+        # the opt-in covers pure writes only.
+        return all(
+            record is not None
+            and not record.complete
+            and record.request.operation == "commit"
+            for record in records
         )
-    mode_ok = (
-        batch.forward_mode.is_decode()
-        if phase == "decode"
-        else batch.forward_mode.is_extend()
-    )
-    if not mode_ok:
-        return False
-    records = [runtime.worker_sessions.requests.get(rid) for rid in rids]
-    if all(
-        record is not None
-        and not record.complete
-        and record.request.operation == "query"
-        for record in records
-    ):
-        return True
-    if not write_prefill_allowed(phase):
-        return False
-    # A forward that mixes a query with a write has no measured equivalent, so
-    # the opt-in covers pure writes only.
-    return all(
-        record is not None
-        and not record.complete
-        and record.request.operation == "commit"
-        for record in records
-    )
+
+_decode_reasons = DecodeGraph._decode_reasons
+_graph_key_value = DecodeGraph._graph_key_value
+_record = DecodeGraph._record
+install_decode_query_guard = DecodeGraph.install_decode_query_guard
+install_dp_query_consensus = DecodeGraph.install_dp_query_consensus
+install_logits_output_bridge = DecodeGraph.install_logits_output_bridge
+query_graph_allowed = DecodeGraph.query_graph_allowed
+write_prefill_allowed = DecodeGraph.write_prefill_allowed
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -15,7 +15,8 @@ from __future__ import annotations
 import pytest
 
 from sglang.srt.memory.ledger.access_stack import AccessStack
-from sglang.srt.memory.ledger.interference import OnlineInterference, quotas
+from sglang.srt.memory.ledger.interference import OnlineInterference, Interference
+quotas = Interference.quotas
 
 
 def test_access_stack_ranks_the_most_recent_access_first():

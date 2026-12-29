@@ -15,22 +15,57 @@ from sglang.srt.memory.runtime.tenancy import TenantAuthError, TenantMismatchErr
 
 logger = logging.getLogger(__name__)
 
+_TIMING_HEADERS = (
+    ("server_admission_wait_ms", "x-memt-server-wait-ms"),
+    ("queue_wait_ms", "x-memt-queue-wait-ms"),
+    ("capacity_wait_ms", "x-memt-capacity-wait-ms"),
+    ("capacity_attempt_ms", "x-memt-capacity-attempt-ms"),
+    ("restore_wait_ms", "x-memt-restore-wait-ms"),
+    ("other_wait_ms", "x-memt-prepare-other-ms"),
+)
 
-def _credentials(scope):
-    """Read both places a tenant key may travel.
 
-    ``Authorization`` is what SGLang's own API key uses, so a deployment that
-    enables both auth layers puts the tenant key in ``x-memt-tenant-key``
-    instead of fighting over one header.
-    """
-    authorization = tenant_key = None
-    for key, value in scope.get("headers") or ():
-        key = key.lower()
-        if key == b"authorization":
-            authorization = value.decode("latin-1")
-        elif key == b"x-memt-tenant-key":
-            tenant_key = value.decode("latin-1")
-    return authorization, tenant_key
+
+class Admission:
+    @staticmethod
+    def _timing_headers(timing):
+        """Carry the server-side wait partition on the forwarded response.
+
+        The client's TTFT clock cannot see inside prepare(); these headers let an
+        evaluation separate service queue wait, restore wait and model time without
+        guessing from aggregate counters.
+        """
+        if not isinstance(timing, dict):
+            return []
+        headers = []
+        for field, header in _TIMING_HEADERS:
+            value = timing.get(field)
+            if isinstance(value, (int, float)):
+                headers.append((header.encode(), f"{float(value):.3f}".encode()))
+        return headers
+
+    @staticmethod
+    def _credentials(scope):
+        """Read both places a tenant key may travel.
+
+        ``Authorization`` is what SGLang's own API key uses, so a deployment that
+        enables both auth layers puts the tenant key in ``x-memt-tenant-key``
+        instead of fighting over one header.
+        """
+        authorization = tenant_key = None
+        for key, value in scope.get("headers") or ():
+            key = key.lower()
+            if key == b"authorization":
+                authorization = value.decode("latin-1")
+            elif key == b"x-memt-tenant-key":
+                tenant_key = value.decode("latin-1")
+        return authorization, tenant_key
+
+_credentials = Admission._credentials
+_timing_headers = Admission._timing_headers
+
+
+
 
 
 class MemoryRequestMiddleware:
@@ -42,6 +77,8 @@ class MemoryRequestMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        self.service.adaptive_budget.start()
+        self.service.adaptive_eviction.start()
         path = scope.get("path", "").rstrip("/")
         if path in {
             "/flush_cache",
@@ -95,13 +132,18 @@ class MemoryRequestMiddleware:
                 payload, tenant=tenant
             )
             buffered = self.service.buffered_commit(request)
+            timing_headers = _timing_headers(
+                dict(getattr(state, "admission_timing", {}) or {})
+            )
         except (ValueError, SessionError, TimeoutError, OSError) as error:
             return await self._exception(send, error)
         if buffered:
             # The segment was accepted into its transaction's buffer: there is no
             # native request to forward, and the acknowledgement is the whole
             # response a commit segment ever produces.
-            return await self._buffered_commit(send, request, internal, state)
+            return await self._buffered_commit(
+                send, request, internal, state, headers=timing_headers
+            )
 
         rewritten = json.dumps(forwarded).encode()
         messages[:] = [{"type": "http.request", "body": rewritten, "more_body": False}]
@@ -112,7 +154,9 @@ class MemoryRequestMiddleware:
             if k.lower() not in {b"content-length", b"transfer-encoding"}
         ] + [(b"content-length", str(len(rewritten)).encode())]
         if forwarded.get("stream"):
-            return await self._stream(scope, replay, send, request, internal, state)
+            return await self._stream(
+                scope, replay, send, request, internal, state, headers=timing_headers
+            )
         status = 500
         complete = False
         response = []
@@ -169,9 +213,9 @@ class MemoryRequestMiddleware:
                 reason or "Native request failed or returned an incomplete result",
             )
         result["meta_info"]["id"] = request.rid
-        await self._json(send, status, result)
+        await self._json(send, status, result, headers=timing_headers)
 
-    async def _stream(self, scope, receive, send, request, internal, state):
+    async def _stream(self, scope, receive, send, request, internal, state, *, headers=None):
         """Forward real increments, but hold success until worker retirement."""
         decoder = SSEDecoder()
         started = False
@@ -199,6 +243,7 @@ class MemoryRequestMiddleware:
                             (b"content-type", b"text/event-stream"),
                             (b"cache-control", b"no-cache"),
                             (b"x-accel-buffering", b"no"),
+                            *(headers or ()),
                         ],
                     }
                 )
@@ -369,7 +414,7 @@ class MemoryRequestMiddleware:
                 exc_info=(type(error), error, error.__traceback__),
             )
 
-    async def _buffered_commit(self, send, request, internal, state):
+    async def _buffered_commit(self, send, request, internal, state, *, headers=None):
         """Answer a commit segment whose tokens the transaction buffered.
 
         A commit produces no output tokens, so the only thing to report is that
@@ -390,7 +435,7 @@ class MemoryRequestMiddleware:
             await self._finish(request, internal, state, success=True, result=result)
         except (ValueError, SessionError, TimeoutError, OSError) as error:
             return await self._exception(send, error)
-        await self._json(send, 200, result)
+        await self._json(send, 200, result, headers=headers)
 
     @classmethod
     async def _exception(cls, send, error):
@@ -430,7 +475,7 @@ class MemoryRequestMiddleware:
         )
 
     @staticmethod
-    async def _json(send, status, result):
+    async def _json(send, status, result, *, headers=None):
         body = json.dumps(result).encode()
         await send(
             {
@@ -439,6 +484,7 @@ class MemoryRequestMiddleware:
                 "headers": [
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode()),
+                    *(headers or ()),
                 ],
             }
         )

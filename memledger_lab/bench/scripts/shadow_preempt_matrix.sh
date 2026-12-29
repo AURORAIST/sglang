@@ -53,7 +53,7 @@ run_arm() {
     fi
     
     echo "[preempt] running client: $label"
-    "$PY" python/shadow_preempt.py run --url "$URL" --label "$label" --out "$OUT/$label" \
+    "$PY" python/shadow_lab.py preempt run --url "$URL" --label "$label" --out "$OUT/$label" \
         --episodes "$EPISODES" --history-tokens "$HISTORY" --windows "$WINDOWS" \
         --collide-every "$COLLIDE_EVERY" "${extra[@]}"
 }
@@ -73,7 +73,7 @@ run_arm warm-chunked MEMT_SHADOW_KV=1 MEMT_SHADOW_KV_CHUNK_TOKENS=1024 \
     MEMT_SHADOW_KV_SIM_REUSE=1 MEMT_SHADOW_KV_SIM_WINDOW_MS=1200
 
 # Generate Comparison
-"$PY" python/shadow_preempt.py compare \
+"$PY" python/shadow_lab.py preempt compare \
     --runs "off=$OUT/off" "warm-unchunked=$OUT/warm-unchunked" "warm-chunked=$OUT/warm-chunked" \
     --out "$OUT/summary.json"
 

@@ -1,6 +1,7 @@
 import unittest,json
 from types import SimpleNamespace as Obj
-from target259 import drain
+from target259 import Target259
+drain = Target259.drain
 P='test|'
 def msg(i,act='fence',kind='completed'):
     return Obj(rid=P+json.dumps(dict(action=act,request_id=i,outcome=kind)))

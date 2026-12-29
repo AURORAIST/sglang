@@ -3,7 +3,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from sglang.srt.memory.resource.adapters import pool_view
+from sglang.srt.memory.resource.adapters import Adapters
+pool_view = Adapters.pool_view
 
 
 def view(a):

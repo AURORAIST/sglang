@@ -77,28 +77,37 @@ class VersionBarrier:
         return result
 
 
-def fanout(owner, peers, session, instance, version):
-    """Synchronous CPU harness, explicit peer set. Confirmation follows every ack."""
-    envelope = dict(session=session, instance=instance, version=version)
-    for peer in peers:
-        reply = peer.apply(dict(envelope, action="publish_echo"))
-        if reply["version"] != version:
-            raise SessionError("Replica did not acknowledge the requested version")
-    return owner.apply(dict(envelope, action="publish_confirm"))
+
+class Prefix:
+    @staticmethod
+    def fanout(owner, peers, session, instance, version):
+        """Synchronous CPU harness, explicit peer set. Confirmation follows every ack."""
+        envelope = dict(session=session, instance=instance, version=version)
+        for peer in peers:
+            reply = peer.apply(dict(envelope, action="publish_echo"))
+            if reply["version"] != version:
+                raise SessionError("Replica did not acknowledge the requested version")
+        return owner.apply(dict(envelope, action="publish_confirm"))
+
+    @staticmethod
+    def prefix_action(barrier, session, instance, version, *, native_hit, complete_history):
+        '''Read-only decision. A native hit must already include the prefix match.'''
+        mem = barrier.scheduler.memory
+        if instance is None or barrier.instance_of(session) != instance:
+            return "reject_instance"
+        if (session in mem.publishing or session in mem.invalidation_pending
+                or session in mem.pending_commit or (session, instance) in barrier.unsettled):
+            return "wait"
+        if type(version) is not int or version < 0 or version != mem.get_published_version(session):
+            return "reject_version"
+        if native_hit is True:
+            return "reuse"
+        if native_hit is not False:
+            return "unknown"
+        return "rebuild" if complete_history is True else "history_required"
+
+fanout = Prefix.fanout
+prefix_action = Prefix.prefix_action
 
 
-def prefix_action(barrier, session, instance, version, *, native_hit, complete_history):
-    '''Read-only decision. A native hit must already include the prefix match.'''
-    mem = barrier.scheduler.memory
-    if instance is None or barrier.instance_of(session) != instance:
-        return "reject_instance"
-    if (session in mem.publishing or session in mem.invalidation_pending
-            or session in mem.pending_commit or (session, instance) in barrier.unsettled):
-        return "wait"
-    if type(version) is not int or version < 0 or version != mem.get_published_version(session):
-        return "reject_version"
-    if native_hit is True:
-        return "reuse"
-    if native_hit is not False:
-        return "unknown"
-    return "rebuild" if complete_history is True else "history_required"
+

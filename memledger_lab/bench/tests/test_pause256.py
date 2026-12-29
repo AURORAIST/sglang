@@ -1,8 +1,12 @@
 import unittest, gc, json, tempfile, ast
 from types import SimpleNamespace as Obj
 from pathlib import Path
-from audit_pause256 import clusters, intersects
-from probe256 import Recorder, observe
+from audit_pause256 import AuditPause256
+clusters = AuditPause256.clusters
+intersects = AuditPause256.intersects
+from probe256 import Probe256
+Recorder = Probe256.Recorder
+observe = Probe256.observe
 
 class Fake:
     def __init__(self):

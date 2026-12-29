@@ -15,13 +15,15 @@ class MemTDeepseekV4ForCausalLM(NativeDeepseekV4):
     """Native backbone names plus the published MemT memory parameter names."""
 
     def __init__(self, config, quant_config=None, prefix=""):
-        from sglang.srt.memory.runtime.features import enabled
+        from sglang.srt.memory.runtime.features import Features
+        enabled = Features.enabled
 
         if enabled("C4_STABLE_TOPK"):
             # Stable selection is an optional reference policy. Native top-k
             # remains usable with capture when the operator selects it.
             from sglang.srt.memory.runtime.stable_c4 import STABLE_TOPK_WIDTH
-            from sglang.srt.memory.runtime.stable_c4 import install as install_stable_c4
+            from sglang.srt.memory.runtime.stable_c4 import StableC4
+            install_stable_c4 = StableC4.install
 
             # The fallback is the width stable_c4 itself ships a kernel for, so a
             # config without index_topk and the installer agree by construction
@@ -33,10 +35,9 @@ class MemTDeepseekV4ForCausalLM(NativeDeepseekV4):
         if enabled("MEMORY_DECODE_GRAPH"):
             from sglang.srt.runtime_context import get_server_args
 
-            from sglang.srt.memory.runtime.features import (
-                require_flash_capture_owners,
-                validate_flash_decode_graph,
-            )
+            from sglang.srt.memory.runtime.features import Features
+            require_flash_capture_owners = Features.require_flash_capture_owners
+            validate_flash_decode_graph = Features.validate_flash_decode_graph
 
             validate_flash_decode_graph(get_server_args())
             require_flash_capture_owners()

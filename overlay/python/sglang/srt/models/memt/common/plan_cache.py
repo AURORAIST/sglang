@@ -4,7 +4,8 @@ from functools import lru_cache
 
 import torch
 
-from sglang.srt.memory.runtime.features import enabled
+from sglang.srt.memory.runtime.features import Features
+enabled = Features.enabled
 
 
 @lru_cache(maxsize=64)

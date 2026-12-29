@@ -21,7 +21,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.memory.protocol import prefix_fingerprint as _fingerprint
-from sglang.srt.memory.runtime.features import commit_continuation
+from sglang.srt.memory.runtime.features import Features
+commit_continuation = Features.commit_continuation
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -337,6 +338,37 @@ class StreamingSession(BasePrefixCache):
         if isinstance(node, _VirtualNode):
             return DecLockRefResult()
         return None
+
+    def peek_query_prefix_len(self, req: Req) -> Optional[int]:
+        """Read the current streaming prefix without borrowing a row or mutating KV.
+
+        A preview is never a cache hit. Only try_match_prefix may hand out
+        native state. Unknown or unsupported layouts deliberately return None.
+        """
+        session = getattr(req, "session", None)
+        if (session is None or not session.owns_streaming_request(req)
+                or req.to_finish is not None or req.output_ids
+                or getattr(req, "input_embeds", None) is not None
+                or getattr(req, "positional_embed_overrides", None) is not None
+                or getattr(req, "return_logprob", False)):
+            return None
+        sid = session.session_id
+        slot = self.slots.get(sid)
+        if slot is None or not slot.is_holding_kv:
+            return 0
+        if (slot.req_pool_idx is None or slot.kv_committed_len < 0
+                or slot.memory_version != self.memory_versions.get(sid, slot.memory_version)):
+            return None
+        ids = req.origin_input_ids
+        limit = min(slot.kv_committed_len, max(0, len(ids)-1))
+        required = slot.prefix_token_ids
+        if required is not None:
+            if tuple(ids[:len(required)]) != required:
+                return None
+            limit = min(limit, len(required))
+        if limit < slot.cache_protected_len:
+            return None
+        return limit
 
     def find_active_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
         """Returns an active slot for this req, or None.
@@ -1017,7 +1049,9 @@ class StreamingSession(BasePrefixCache):
         alloc/free paths (same convention as the sibling ``session_held_*``
         accessors).
         """
-        from sglang.srt.memory.counts import count_buffer_slots, count_index_slots
+        from sglang.srt.memory.counts import Counts
+        count_buffer_slots = Counts.count_buffer_slots
+        count_index_slots = Counts.count_index_slots
 
         total = 0
         for slot in self._held_slots():

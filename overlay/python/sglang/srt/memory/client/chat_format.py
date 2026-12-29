@@ -8,83 +8,120 @@ from pathlib import Path
 from sglang.srt.models.memt.common.snapshot_identity import snapshot_identity
 
 
-def token_ids(value):
-    if (
-        not isinstance(value, (list, tuple))
-        or not value
-        or any(type(token_id) is not int or token_id < 0 for token_id in value)
-    ):
-        raise ValueError("Expected nonempty token IDs")
-    return tuple(value)
 
+class ChatFormatOps:
+    @staticmethod
+    def token_ids(value):
+        if (
+            not isinstance(value, (list, tuple))
+            or not value
+            or any(type(token_id) is not int or token_id < 0 for token_id in value)
+        ):
+            raise ValueError("Expected nonempty token IDs")
+        return tuple(value)
 
-def text(value):
-    if not isinstance(value, str):
-        raise ValueError("Expected text")
-    return value
+    @staticmethod
+    def text(value):
+        if not isinstance(value, str):
+            raise ValueError("Expected text")
+        return value
 
-
-def load_chat_format(
-    path,
-    *,
-    tokenizer,
-    chat_template_kwargs=None,
-    chat_encoding_spec="auto",
-    deepseek_encoder=None,
-):
-    """Return (chat_format, parser) for a local Nano, Flash or Pro checkpoint.
-
-    The tokenizer is supplied separately. Following SGLang's separation,
-    chat_format applies the HF chat template or native chat_encoding; parser
-    handles reasoning and function calls. These lightweight client objects do
-    not import SGLang's server managers.
-
-    Flash defaults to its trusted local encoding_dsv4.py. Set
-    chat_encoding_spec=None to explicitly use its HF chat template instead.
-    chat_template_kwargs supplies defaults such as enable_thinking; chat()
-    can override thinking for an individual turn.
-    """
-    from sglang.srt.memory.client.parsers import DeepSeekResponseParser, QwenResponseParser
-    from sglang.srt.models.memt.common.hf_config import memt_model
-
-    path = Path(path).resolve(strict=True)
-    config = json.loads((path / "config.json").read_text())
-    model = memt_model(config)
-    if model not in {"memt-nano", "memt-flash", "memt-pro"}:
-        raise ValueError("Expected a MemT-1.0-Nano, Flash or Pro model directory")
-    if chat_encoding_spec not in {"auto", None, "dsv4"}:
-        raise ValueError(f"Unsupported chat_encoding_spec: {chat_encoding_spec!r}")
-    if model in {"memt-nano", "memt-pro"}:
-        if deepseek_encoder is not None or chat_encoding_spec == "dsv4":
-            raise ValueError("DeepSeek encoding requires MemT-1.0-Flash")
-        format_type = NemotronChatFormat if model == "memt-pro" else QwenChatFormat
-        chat_format = format_type(
-            tokenizer, model_config=config, chat_template_kwargs=chat_template_kwargs
-        )
-        return chat_format, QwenResponseParser(
-            tokenizer, eos_token_ids=chat_format.eos_token_ids
-        )
-    if chat_encoding_spec is None:
-        if deepseek_encoder is not None:
-            raise ValueError("Choose a DeepSeek encoder or the HF chat template")
-        chat_format = DeepSeekChatFormat(
-            tokenizer,
-            chat_template_kwargs=chat_template_kwargs or {},
-            model_config=config,
-        )
-        return chat_format, DeepSeekResponseParser(
-            tokenizer, eos_token_ids=chat_format.eos_token_ids
-        )
-    encoder = _load_deepseek_encoder(deepseek_encoder or path / "encoding_dsv4.py")
-    chat_format = DeepSeekChatFormat(
-        tokenizer, encode_messages=encoder.encode_messages, model_config=config
-    )
-    chat_format.chat_template_kwargs.update(chat_template_kwargs or {})
-    return chat_format, DeepSeekResponseParser(
+    @staticmethod
+    def load_chat_format(
+        path,
+        *,
         tokenizer,
-        eos_token_ids=chat_format.eos_token_ids,
-        parse_message=encoder.parse_message_from_completion_text,
-    )
+        chat_template_kwargs=None,
+        chat_encoding_spec="auto",
+        deepseek_encoder=None,
+    ):
+        """Return (chat_format, parser) for a local Nano, Flash or Pro checkpoint.
+
+        The tokenizer is supplied separately. Following SGLang's separation,
+        chat_format applies the HF chat template or native chat_encoding; parser
+        handles reasoning and function calls. These lightweight client objects do
+        not import SGLang's server managers.
+
+        Flash defaults to its trusted local encoding_dsv4.py. Set
+        chat_encoding_spec=None to explicitly use its HF chat template instead.
+        chat_template_kwargs supplies defaults such as enable_thinking; chat()
+        can override thinking for an individual turn.
+        """
+        from sglang.srt.memory.client.parsers import DeepSeekResponseParser, QwenResponseParser
+        from sglang.srt.models.memt.common.hf_config import memt_model
+
+        path = Path(path).resolve(strict=True)
+        config = json.loads((path / "config.json").read_text())
+        model = memt_model(config)
+        if model not in {"memt-nano", "memt-flash", "memt-pro"}:
+            raise ValueError("Expected a MemT-1.0-Nano, Flash or Pro model directory")
+        if chat_encoding_spec not in {"auto", None, "dsv4"}:
+            raise ValueError(f"Unsupported chat_encoding_spec: {chat_encoding_spec!r}")
+        if model in {"memt-nano", "memt-pro"}:
+            if deepseek_encoder is not None or chat_encoding_spec == "dsv4":
+                raise ValueError("DeepSeek encoding requires MemT-1.0-Flash")
+            format_type = NemotronChatFormat if model == "memt-pro" else QwenChatFormat
+            chat_format = format_type(
+                tokenizer, model_config=config, chat_template_kwargs=chat_template_kwargs
+            )
+            return chat_format, QwenResponseParser(
+                tokenizer, eos_token_ids=chat_format.eos_token_ids
+            )
+        if chat_encoding_spec is None:
+            if deepseek_encoder is not None:
+                raise ValueError("Choose a DeepSeek encoder or the HF chat template")
+            chat_format = DeepSeekChatFormat(
+                tokenizer,
+                chat_template_kwargs=chat_template_kwargs or {},
+                model_config=config,
+            )
+            return chat_format, DeepSeekResponseParser(
+                tokenizer, eos_token_ids=chat_format.eos_token_ids
+            )
+        encoder = _load_deepseek_encoder(deepseek_encoder or path / "encoding_dsv4.py")
+        chat_format = DeepSeekChatFormat(
+            tokenizer, encode_messages=encoder.encode_messages, model_config=config
+        )
+        chat_format.chat_template_kwargs.update(chat_template_kwargs or {})
+        return chat_format, DeepSeekResponseParser(
+            tokenizer,
+            eos_token_ids=chat_format.eos_token_ids,
+            parse_message=encoder.parse_message_from_completion_text,
+        )
+
+    @staticmethod
+    def _load_deepseek_encoder(path):
+        """Execute only the explicitly selected, trusted local encoder module."""
+        path = Path(path).resolve(strict=True)
+        if not path.is_file() or path.suffix != ".py":
+            raise ValueError("Expected a local DeepSeek Python encoder file")
+        spec = spec_from_file_location("memt_deepseek_checkpoint_encoder", path)
+        if spec is None or spec.loader is None:
+            raise ValueError("Cannot load the DeepSeek checkpoint encoder")
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @staticmethod
+    def chunks(ids, *, chunk_tokens):
+        if type(chunk_tokens) is not int or chunk_tokens < 1:
+            raise ValueError("chunk_tokens must be a positive integer")
+        exact = token_ids(ids)
+        return tuple(
+            exact[start : start + chunk_tokens]
+            for start in range(0, len(exact), chunk_tokens)
+        )
+
+_load_deepseek_encoder = ChatFormatOps._load_deepseek_encoder
+chunks = ChatFormatOps.chunks
+load_chat_format = ChatFormatOps.load_chat_format
+text = ChatFormatOps.text
+token_ids = ChatFormatOps.token_ids
+
+
+
+
+
 
 
 class ChatFormat:
@@ -394,24 +431,5 @@ class DeepSeekChatFormat(ChatFormat):
         )
 
 
-def _load_deepseek_encoder(path):
-    """Execute only the explicitly selected, trusted local encoder module."""
-    path = Path(path).resolve(strict=True)
-    if not path.is_file() or path.suffix != ".py":
-        raise ValueError("Expected a local DeepSeek Python encoder file")
-    spec = spec_from_file_location("memt_deepseek_checkpoint_encoder", path)
-    if spec is None or spec.loader is None:
-        raise ValueError("Cannot load the DeepSeek checkpoint encoder")
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
-def chunks(ids, *, chunk_tokens):
-    if type(chunk_tokens) is not int or chunk_tokens < 1:
-        raise ValueError("chunk_tokens must be a positive integer")
-    exact = token_ids(ids)
-    return tuple(
-        exact[start : start + chunk_tokens]
-        for start in range(0, len(exact), chunk_tokens)
-    )

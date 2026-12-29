@@ -1,4 +1,6 @@
-from admission247 import gate,release_window
+from admission247 import Admission247
+gate = Admission247.gate
+release_window = Admission247.release_window
 
 def test_no_release_credit_without_active_decode():
     assert not release_window([], .03001, .12001)

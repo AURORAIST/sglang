@@ -54,7 +54,8 @@ def test_missing_reference_is_unknown():
 
 
 def test_reserved_metadata_has_no_effect(tmp_path):
-    from audit228 import Audit
+    from audit228 import Audit228
+    Audit = Audit228.Audit
     r = SimpleNamespace(rid="a",sid="A",version=0)
     views=[]
     for weight in (None,1,3,1000):

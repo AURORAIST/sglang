@@ -10,7 +10,8 @@ experiment measures.
 from types import SimpleNamespace
 
 from sglang.srt.ledger.state import collector as collector_module
-from sglang.srt.memory.control import audit_state
+from sglang.srt.memory.control import Control
+audit_state = Control.audit_state
 
 
 def _scheduler(calls):

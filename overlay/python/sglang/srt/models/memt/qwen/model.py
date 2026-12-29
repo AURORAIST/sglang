@@ -62,7 +62,8 @@ class MemTQwen3_5MoeForCausalLM(nn.Module):
         missing = set(dict(self.named_parameters())) - result
         if missing:
             raise ValueError(f"Qwen native weights are missing: {sorted(missing)[:8]}")
-        from sglang.srt.memory.runtime.features import enabled
+        from sglang.srt.memory.runtime.features import Features
+        enabled = Features.enabled
 
         if enabled("PREFILL_GRAPH"):
             from sglang.srt.models.memt.qwen.padding import install_live_gate_projection

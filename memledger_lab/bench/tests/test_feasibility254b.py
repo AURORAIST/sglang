@@ -1,5 +1,13 @@
 import unittest
-from feasibility254 import *
+from feasibility254 import Feasibility254
+Action = Feasibility254.Action
+Decision = Feasibility254.Decision
+Live = Feasibility254.Live
+assess = Feasibility254.assess
+dataclass = Feasibility254.dataclass
+decide = Feasibility254.decide
+finite = Feasibility254.finite
+isfinite = Feasibility254.isfinite
 class Feas(unittest.TestCase):
  def setUp(self):
   self.q=Action('query',95);self.c=Action('commit',110);self.d=Action('decode',10,True,True)

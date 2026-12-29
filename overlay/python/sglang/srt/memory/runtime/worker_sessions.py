@@ -17,6 +17,8 @@ from sglang.srt.memory.protocol import (
     UnknownSessionError,
 )
 from sglang.srt.memory.runtime import audit
+from .empty_read import EmptyRead, EmptyReadPolicy
+from .features import enabled
 from sglang.srt.memory.runtime.config import (
     MAX_TRANSACTION_RECEIPTS,
     lazy_slots_enabled,
@@ -30,6 +32,9 @@ class Transaction:
     handle: SlotHandle
     receipts: dict = field(default_factory=dict)
     has_memory: bool = False
+    # Published version the candidate was copied from. Publish refuses a
+    # mismatched base so an old transaction can never overwrite newer state.
+    base_version: int | None = None
     # Tokens this transaction will write, accumulated from commit segments that
     # were buffered instead of forwarded one by one. Their forward is the
     # publish's, so the payload belongs to the transaction, not to a segment.
@@ -47,8 +52,9 @@ class Transaction:
 @dataclass
 class StateLease:
     request: MemoryRequest
-    handle: SlotHandle
+    handle: SlotHandle | None
     state: str = "active"
+    empty: EmptyRead | None = None
 
 
 @dataclass
@@ -71,12 +77,16 @@ class PreparedRequest:
 
     @property
     def slot(self):
+        if self.lease.handle is None:
+            raise SessionError("Logical empty read has no physical slot")
         return self.lease.handle.slot
 
 
 class WorkerSessions:
     def __init__(self, pool):
         self.pool = pool
+        self.lifecycle_trace = None
+        self.empty_reads = EmptyReadPolicy(enabled("EMPTY_READ"))
         self.transactions = {}
         self.requests = {}
         self.retiring = {}
@@ -107,6 +117,7 @@ class WorkerSessions:
             self.pool.ensure(session, source=source)
         self.memory_read[session] = memory_read
         self.instances[session] = instance
+        self.empty_reads.created(session, instance, source, session in self.pool.sessions)
         self.has_memory[session] = (
             self.has_memory[source] if source is not None else False
         )
@@ -136,7 +147,16 @@ class WorkerSessions:
         if self.residency is not None:
             self.residency.require_gpu_access(session)
 
+    def reads_physical(self, request):
+        record = self.requests[request.rid]
+        token = record.lease.empty
+        if token is not None:
+            self.empty_reads.validate(self, request, token)
+            return False
+        return self.memory_read[request.session]
+
     def _ensure_published_slot(self, session):
+        self.empty_reads.invalidate(session)
         if session not in self.pool.sessions:
             self.pool.ensure(session)
         return self.pool.published(session)
@@ -170,11 +190,16 @@ class WorkerSessions:
             raise SessionError("Session already has a transaction")
         if not isinstance(transaction, str) or not transaction:
             raise ValueError("A transaction ID is required")
+        if self.empty_reads.enabled and any(
+            r.request.session == session and r.lease.empty is not None
+            for group in (self.requests, self.retiring) for r in group.values()
+        ):
+            raise SessionError("Fence the logical read before opening a transaction")
         if len(self.transactions) >= self.pool.max_commits:
             raise CapacityError("Transaction capacity exhausted")
         return True
 
-    def begin(self, session, transaction):
+    def begin(self, session, transaction, *, base_version=None):
         self.require_gpu_access(session)
         if not self.needs_begin(session, transaction):
             return
@@ -186,7 +211,10 @@ class WorkerSessions:
             self.pool.return_slot(handle)
             raise
         self.transactions[session] = Transaction(
-            transaction, handle, has_memory=self.has_memory[session]
+            transaction,
+            handle,
+            has_memory=self.has_memory[session],
+            base_version=base_version,
         )
 
     def transaction(self, session, transaction):
@@ -199,12 +227,22 @@ class WorkerSessions:
         )
         return value
 
-    def prepare(self, rid, transaction=None, *, receipt=None, payload=None):
+    def prepare(self, rid, transaction=None, *, receipt=None, payload=None, empty_read=None):
         request = MemoryRequest.from_rid(rid)
         receipt = receipt or request.nonce
         self.require_gpu_access(request.session)
         if self.has_active_request(request.session):
             raise SessionError("Session has an active request")
+        if empty_read is not None:
+            self.empty_reads.validate(self, request, empty_read)
+            if transaction is not None or payload is not None:
+                raise SessionError("Empty reads cannot carry transaction data")
+            self.requests[rid] = PreparedRequest(
+                request, StateLease(request, None, empty=empty_read), receipt=receipt
+            )
+            self._trace_event("empty_acquire", request.session, None, rid=rid,
+                              version=empty_read.version)
+            return
         transaction_state = None
         if request.operation == "commit":
             transaction_state = self.transaction(request.session, transaction)
@@ -243,6 +281,7 @@ class WorkerSessions:
         if (
             record is not None
             and not record.accessed
+            and record.lease.empty is None
             and (
                 record.request.operation == "commit"
                 or self.memory_read[record.request.session]
@@ -267,6 +306,16 @@ class WorkerSessions:
             and session not in self.deferred_slots
         ]
 
+    def configure_lifecycle_trace(self, *, run_id=None, capacity=1024):
+        from .lifecycle_trace import LifecycleTrace
+        self.lifecycle_trace = None if run_id is None else LifecycleTrace(
+            run_id=run_id, capacity=capacity)
+        return self.lifecycle_trace
+
+    def _trace_event(self, kind, session, handle, **fields):
+        if self.lifecycle_trace is not None:
+            self.lifecycle_trace.record(kind, session, self.instances.get(session), handle, **fields)
+
     def advance(self, rid, count):
         """Record the payload a commit's forward already wrote.
 
@@ -282,6 +331,11 @@ class WorkerSessions:
         if record.written + count > record.request.length:
             raise RuntimeError("Commit slices exceed the payload")
         record.written += count
+        if self.lifecycle_trace is not None:
+            session = record.request.session
+            self._trace_event("write", session, record.lease.handle, rid=rid,
+                              transaction=getattr(self.transactions.get(session), "id", None),
+                              start=record.written-count, end=record.written)
         if record.written < record.request.length:
             return
         record.complete = True
@@ -303,6 +357,9 @@ class WorkerSessions:
         published = self.pool.published(record.request.session)
         if published is not None and published.slot != record.slot:
             self._copy(published.slot, record.slot)
+        if self.lifecycle_trace is not None:
+            self._trace_event("rewind", record.request.session, record.lease.handle,
+                              rid=rid, previous_end=record.written)
         record.written = 0
 
     def take_payload(self, session, transaction):
@@ -310,6 +367,9 @@ class WorkerSessions:
         transaction_state = self.transaction(session, transaction)
         payload = list(transaction_state.payload)
         transaction_state.payload.clear()
+        if self.lifecycle_trace is not None:
+            self._trace_event("handoff", session, transaction_state.handle,
+                              transaction=transaction, tokens=len(payload))
         return payload
 
     def buffered_length(self, session, transaction):
@@ -347,18 +407,34 @@ class WorkerSessions:
         for rid in request_ids:
             record = self.retiring.pop(rid, None)
             if record is not None:
-                self.pool.unpin(record.lease.handle)
+                if record.lease.empty is None:
+                    self.pool.unpin(record.lease.handle)
+                else:
+                    self._trace_event("empty_release", record.request.session, None,
+                                      rid=rid, version=record.lease.empty.version)
                 record.lease.state = "released"
+                if self.lifecycle_trace is not None and record.lease.empty is None:
+                    self._trace_event("unpin", record.request.session, record.lease.handle, rid=rid)
 
     def release_deferred(self, session):
         handles = self.deferred_slots.get(session)
         while handles:
             self.pool.return_slot(handles[-1])
-            handles.pop()
+            returned = handles.pop()
+            if self.lifecycle_trace is not None:
+                self._trace_event("return_slot", session, returned)
         self.deferred_slots.pop(session, None)
 
-    def validate_publish(self, session, transaction):
+    def validate_publish(self, session, transaction, *, current_version=None):
         transaction_state = self.transaction(session, transaction)
+        if (
+            transaction_state.base_version is not None
+            and current_version is not None
+            and transaction_state.base_version != current_version
+        ):
+            raise SessionError(
+                "Transaction base version is stale; abort and begin again"
+            )
         if self.has_active_request(session):
             raise SessionError("Fence completed requests before publishing")
         if any(
@@ -376,12 +452,18 @@ class WorkerSessions:
             self.pool.require_idle(handle)
         return transaction_state
 
-    def publish(self, session, transaction):
-        transaction_state = self.validate_publish(session, transaction)
+    def publish(self, session, transaction, *, current_version=None):
+        transaction_state = self.validate_publish(
+            session, transaction, current_version=current_version
+        )
         self.release_deferred(session)
         old = self.pool.published(session)
         self.pool.promote(session, old, transaction_state.handle, transaction)
         self.deferred_slots.setdefault(session, []).append(old)
+        if self.lifecycle_trace is not None:
+            self._trace_event("promote", session, transaction_state.handle,
+                              transaction=transaction, base_version=current_version,
+                              old_slot=old.slot, old_generation=old.generation)
         self.has_memory[session] = transaction_state.has_memory
         self.latest[session] = {
             "transaction": transaction_state.id,
@@ -397,6 +479,9 @@ class WorkerSessions:
         if self.has_active_request(session):
             raise SessionError("Fence requests before aborting")
         self.pool.return_slot(transaction_state.handle)
+        if self.lifecycle_trace is not None:
+            self._trace_event("abort_return", session, transaction_state.handle,
+                              transaction=transaction)
         self.latest[session] = {
             "transaction": transaction_state.id,
             "status": TransactionStatus.ABORTED,
@@ -463,6 +548,7 @@ class WorkerSessions:
         self.require(session)
         if self.has_active_request(session):
             raise SessionError("Fence requests before resetting")
+        self.empty_reads.invalidate(session)
         self.release_deferred(session)
         if session in self.transactions:
             self.abort(session, self.transactions[session].id)

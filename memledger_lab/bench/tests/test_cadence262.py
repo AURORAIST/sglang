@@ -2,7 +2,7 @@ import unittest,os,json,sys,time,tempfile
 from pathlib import Path
 from types import SimpleNamespace as O
 from unittest.mock import patch
-import trace262 as study
+from trace262 import Trace262 as study
 class Gate(unittest.TestCase):
     def test_missing(self):
         self.assertEqual(study.decision(set(),{'x'},True,False,False,False),'no_prior')

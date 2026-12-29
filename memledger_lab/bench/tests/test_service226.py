@@ -6,6 +6,9 @@ def test_slot_contract(monkeypatch):
     for key in ("OBJECTIVE","SLO_PROFILE","TTFT_MS","GAP_MS"):
         monkeypatch.delenv("MEMT_VDQ_"+key,raising=False)
     assert Params.from_env().objective=="slack_fit"
+    monkeypatch.setenv("MEMT_VDQ_OBJECTIVE","tail")
+    default=Params.from_env()
+    assert (default.objective,default.slo_profile,default.ttft_ms,default.gap_ms)==("tail","off",None,None)
     monkeypatch.setenv("MEMT_VDQ_OBJECTIVE","slot_fit")
     p=Params.from_env()
     assert (p.objective,p.slo_profile,p.ttft_ms,p.gap_ms)==("slot_fit","length",120.,120.)

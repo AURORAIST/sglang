@@ -1,6 +1,13 @@
 import unittest
-from ledger263 import occupancy,intersect,splitrun
-from gates263 import gates,transitions,lower,higher
+from ledger263 import Ledger263
+occupancy = Ledger263.occupancy
+intersect = Ledger263.intersect
+splitrun = Ledger263.splitrun
+from gates263 import Gates263
+gates = Gates263.gates
+transitions = Gates263.transitions
+lower = Gates263.lower
+higher = Gates263.higher
 class StageAudit(unittest.TestCase):
     def test_empty_or_single(self):
         self.assertEqual(occupancy(dict(tx={})),[])

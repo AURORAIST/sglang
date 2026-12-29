@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from sglang.srt.memory import config
-from sglang.srt.memory.control import _fence_session_requests
+from sglang.srt.memory.control import Control
+_fence_session_requests = Control._fence_session_requests
 
 
 class Req:

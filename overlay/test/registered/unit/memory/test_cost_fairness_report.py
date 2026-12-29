@@ -1,4 +1,5 @@
-from sglang.srt.memory.ledger.cost_fairness import cost_fairness_report
+from sglang.srt.memory.ledger.cost_fairness import CostFairness
+cost_fairness_report = CostFairness.cost_fairness_report
 
 
 def pair(victim, cost, beneficiaries=()):

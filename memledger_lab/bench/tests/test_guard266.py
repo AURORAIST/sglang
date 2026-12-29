@@ -1,5 +1,7 @@
 import unittest
-from guard266 import screen,direction
+from guard266 import Guard266
+screen = Guard266.screen
+direction = Guard266.direction
 class GuardCheck(unittest.TestCase):
     def test_closed_intervals(self):
         self.assertEqual(direction([1,2],[2,3]),'overlap')

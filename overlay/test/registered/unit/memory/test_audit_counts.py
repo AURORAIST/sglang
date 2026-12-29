@@ -6,8 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from sglang.srt.memory.control import _req_mamba_slots, routes_memory_control
-from sglang.srt.memory.counts import count_buffer_slots, count_index_slots
+from sglang.srt.memory.control import Control
+_req_mamba_slots = Control._req_mamba_slots
+routes_memory_control = Control.routes_memory_control
+from sglang.srt.memory.counts import Counts
+count_buffer_slots = Counts.count_buffer_slots
+count_index_slots = Counts.count_index_slots
 
 
 class _Sum:
@@ -71,7 +75,8 @@ def test_request_slots_follow_the_lazy_mode(lazy, expected):
 
 
 def test_both_prefixes_route_to_the_memory_dispatcher():
-    from sglang.srt.memory.control import AUDIT_PREFIX, control_prefix
+    from sglang.srt.memory.control import AUDIT_PREFIX, Control
+    control_prefix = Control.control_prefix
 
     assert routes_memory_control(control_prefix() + "{}")
     assert routes_memory_control(AUDIT_PREFIX + "{}")

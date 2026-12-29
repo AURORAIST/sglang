@@ -1,9 +1,17 @@
 """Aggregate failure review and regressions. Never exports row-level inputs."""
 import unittest,csv,math
 from collections import Counter,defaultdict
-from pressure252 import pressure
-from finish252 import Progress,Offer
-from evidence252 import ROOT,DAY,save,load,CUT
+from pressure252 import Pressure252
+pressure = Pressure252.pressure
+from finish252 import Finish252
+Progress = Finish252.Progress
+Offer = Finish252.Offer
+from evidence252 import Evidence252
+ROOT = Evidence252.ROOT
+DAY = Evidence252.DAY
+save = Evidence252.save
+load = Evidence252.load
+CUT = Evidence252.CUT
 from statistics import median
 from bisect import bisect_right
 

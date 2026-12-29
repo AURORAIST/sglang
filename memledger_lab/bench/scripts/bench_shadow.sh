@@ -144,19 +144,19 @@ run_arm() {
         preempt)
             local extra=()
             if [ -n "${BASELINE:-}" ]; then extra=(--baseline "$BASELINE"); fi
-            "$PY" python/shadow_preempt.py run --url "$URL" --label "$arm_label" \
+            "$PY" python/shadow_lab.py preempt run --url "$URL" --label "$arm_label" \
                 --out "$arm_dir" --episodes "$EPISODES" --history-tokens "$HISTORY" \
                 --windows "$WINDOWS" --collide-every "$COLLIDE_EVERY" \
                 "${extra[@]}"
             if [ "$arm_label" = "off" ]; then BASELINE="$arm_dir"; fi
             ;;
         e5)
-            "$PY" python/shadow_e5_lab.py --url "$URL" --label "$arm_label" --out "$arm_dir" \
+            "$PY" python/shadow_lab.py e5 --url "$URL" --label "$arm_label" --out "$arm_dir" \
                 --model "$MODEL" --sessions "$SESSIONS" --turns "$TURNS" --windows "$WINDOWS" \
                 --queries-per-publish "$QUERIES_PER_PUBLISH" "${QUERY_ARGS[@]}"
             ;;
         basic)
-            "$PY" python/shadow_lab.py run --url "$URL" --label "$arm_label" --out "$arm_dir" \
+            "$PY" python/shadow_lab.py basic run --url "$URL" --label "$arm_label" --out "$arm_dir" \
                 --episodes "$EPISODES" --history-tokens "$HISTORY" --windows "$WINDOWS"
             ;;
         dataset)
@@ -181,7 +181,7 @@ case "$MODE" in
         run_arm warm-chunked MEMT_SHADOW_KV=1 MEMT_SHADOW_KV_CHUNK_TOKENS=1024 \
             MEMT_SHADOW_KV_SIM_REUSE=1 MEMT_SHADOW_KV_SIM_WINDOW_MS=1200
         
-        "$PY" python/shadow_preempt.py compare \
+        "$PY" python/shadow_lab.py preempt compare \
             --runs "off=$OUT/off" "warm-unchunked=$OUT/warm-unchunked" "warm-chunked=$OUT/warm-chunked" \
             --out "$OUT/summary.json"
         ;;
@@ -210,7 +210,7 @@ case "$MODE" in
             esac
         done
         if [ -f "$OUT/off/episodes.jsonl" ] && [ -f "$OUT/always/episodes.jsonl" ]; then
-            "$PY" python/shadow_e5_lab.py \
+            "$PY" python/shadow_lab.py e5 \
                 --compare-off "$OUT/off" --compare-always "$OUT/always" \
                 --compare-out "$OUT/paired-roi.json"
         fi
@@ -219,7 +219,7 @@ case "$MODE" in
         run_arm shadow-off MEMT_SHADOW_KV=0
         run_arm shadow-on MEMT_SHADOW_KV=1
         
-        "$PY" python/shadow_report.py --off "$OUT/shadow-off" --on "$OUT/shadow-on" \
+        "$PY" python/shadow_lab.py report --off "$OUT/shadow-off" --on "$OUT/shadow-on" \
             --out "$OUT/report.html"
         ;;
     dataset)

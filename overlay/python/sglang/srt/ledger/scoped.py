@@ -212,6 +212,10 @@ class Conversation:
     migrations: int = 0
     migration_bytes: int = 0
     migration_seconds: float = 0.0
+    evict_bytes: int = 0
+    evict_seconds: float = 0.0
+    restore_bytes: int = 0
+    restore_seconds: float = 0.0
     migration_failures: int = 0
 
     # ---- turns ------------------------------------------------------------
@@ -317,6 +321,10 @@ class Conversation:
             "migrations": self.migrations,
             "migration_bytes": self.migration_bytes,
             "migration_seconds": self.migration_seconds,
+            "evict_bytes": self.evict_bytes,
+            "evict_seconds": self.evict_seconds,
+            "restore_bytes": self.restore_bytes,
+            "restore_seconds": self.restore_seconds,
             "migration_failures": self.migration_failures,
             "residency": self.residency.to_dict(),
             "cost": self.cost(prices),
@@ -543,6 +551,14 @@ class ScopedLedger:
                     "tokens_written": 0,
                     "tokens_reused": 0,
                     "tokens_recomputed": 0,
+                    "migrations": 0,
+                    "migration_bytes": 0,
+                    "migration_seconds": 0.0,
+                    "evict_bytes": 0,
+                    "evict_seconds": 0.0,
+                    "restore_bytes": 0,
+                    "restore_seconds": 0.0,
+                    "residency": {},
                     "cost": {},
                     "total_cost": 0.0,
                     "total_saving": 0.0,
@@ -556,8 +572,21 @@ class ScopedLedger:
                 "tokens_written",
                 "tokens_reused",
                 "tokens_recomputed",
+                "migrations",
+                "migration_bytes",
+                "migration_seconds",
+                "evict_bytes",
+                "evict_seconds",
+                "restore_bytes",
+                "restore_seconds",
             ):
-                bucket[name] += detail[name]
+                bucket[name] += detail.get(name, 0) or 0
+            for tier, values in (detail.get("residency") or {}).items():
+                target = bucket["residency"].setdefault(
+                    tier, {"byte_s": 0.0, "seconds": 0.0}
+                )
+                target["byte_s"] += values.get("byte_s", 0.0) or 0.0
+                target["seconds"] += values.get("seconds", 0.0) or 0.0
             for name, value in detail["cost"]["actual"].items():
                 bucket["cost"][name] = bucket["cost"].get(name, 0.0) + value
             bucket["total_cost"] += detail["cost"]["total_actual"]
@@ -739,9 +768,18 @@ def _apply(conversation, record):
         if record["outcome"] == "failed":
             conversation.migration_failures += 1
             return
+        moved_bytes = int(quantities.get("bytes", 0))
+        moved_seconds = float(quantities.get("seconds", 0.0))
         conversation.migrations += 1
-        conversation.migration_bytes += int(quantities.get("bytes", 0))
-        conversation.migration_seconds += float(quantities.get("seconds", 0.0))
+        conversation.migration_bytes += moved_bytes
+        conversation.migration_seconds += moved_seconds
+        direction = (record.get("detail") or {}).get("direction")
+        if kind == "restore" or direction == "h2d":
+            conversation.restore_bytes += moved_bytes
+            conversation.restore_seconds += moved_seconds
+        elif kind == "evict" or direction == "d2h":
+            conversation.evict_bytes += moved_bytes
+            conversation.evict_seconds += moved_seconds
         return
 
     if kind == "residency":

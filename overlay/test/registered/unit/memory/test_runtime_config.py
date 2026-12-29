@@ -43,3 +43,14 @@ def test_set_config_allows_any_int(monkeypatch):
     # ControlChannel handler (_set_config in runtime/control.py).
     features.set_runtime("prefill_tile", -1)
     assert features.runtime_config()["prefill_tile"] == -1
+
+
+def test_continuation_shrink_runtime_override(monkeypatch):
+    monkeypatch.delenv("MEMT_CONTINUATION_SHRINK", raising=False)
+    assert features.continuation_shrink() is True
+    monkeypatch.setenv("MEMT_CONTINUATION_SHRINK", "0")
+    assert features.continuation_shrink() is False
+    features.set_runtime("continuation_shrink", 1)
+    assert features.continuation_shrink() is True
+    features.set_runtime("continuation_shrink", 0)
+    assert features.continuation_shrink() is False

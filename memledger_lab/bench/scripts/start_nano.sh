@@ -25,22 +25,28 @@ export PYTHONPATH="$SGLANG_ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
 
 # Capacity is a deployment choice, not a constant: the many-tenant runs need one
 # logical session per tenant, and the chunk sweep moves the prefill boundary.
-# The default is the multi-tenant shape: forty sessions over 21 GPU slots, so 19
-# of them really live on the host tier and eviction/restore happens.
+# The converged baseline is 24 resident GPU slots over 32 host slots for 40
+# logical sessions, with the adaptive published budget starting at 8 slots.
 MAX_SESSIONS="${MEMT_MAX_SESSIONS:-40}"
 MAX_INFLIGHT="${MEMT_MAX_INFLIGHT_COMMITS:-2}"
 MIN_KV_TOKENS="${MEMT_MIN_KV_TOKENS:-2048}"
 # L1 declares the tri-pool shape explicitly so a deployment can be identified by
-# its capacity alone. Defaults follow the 196 single-card calibration.
-RESIDENT_SLOTS="${MEMT_RESIDENT_SLOTS:-21}"
+# its capacity alone. Defaults follow the converged 24-slot baseline.
+RESIDENT_SLOTS="${MEMT_RESIDENT_SLOTS:-24}"
 CANDIDATE_SLOTS="${MEMT_CANDIDATE_SLOTS:-2}"
-HOST_SLOTS="${MEMT_HOST_SLOTS:-21}"
+HOST_SLOTS="${MEMT_HOST_SLOTS:-32}"
 KV_UNITS="${MEMT_KV_UNITS:-3477}"
 # Oversubscribing logical sessions is valid only with lazy automatic tiering.
-# The default 40-over-21 shape relies on both eviction and a host byte budget;
+# The default 40-over-24 shape relies on both eviction and a host byte budget;
 # baseline mode still disables migration because host_capacity_bytes becomes 0.
 export MEMT_SLOT_POLICY="${MEMT_SLOT_POLICY:-lazy}"
 export MEMT_AUTO_EVICT="${MEMT_AUTO_EVICT:-1}"
+# Adaptive budget is part of the default baseline: initial/min 8 slots, growing
+# up to the provisioned 24-slot ceiling under capacity pressure.
+export MEMT_ADAPTIVE_BUDGET="${MEMT_ADAPTIVE_BUDGET:-1}"
+export MEMT_ADAPTIVE_BUDGET_INITIAL_SLOTS="${MEMT_ADAPTIVE_BUDGET_INITIAL_SLOTS:-8}"
+export MEMT_ADAPTIVE_BUDGET_MIN_SLOTS="${MEMT_ADAPTIVE_BUDGET_MIN_SLOTS:-8}"
+export MEMT_ADAPTIVE_BUDGET_INTERVAL_MS="${MEMT_ADAPTIVE_BUDGET_INTERVAL_MS:-200}"
 # The host tier needs a byte budget or it holds nothing: with the default lazy
 # slot policy, 0 would leave every offloaded session without a home. 4 GiB is a
 # ceiling, not an allocation; the effective cap is host_slots x session_bytes.
@@ -57,8 +63,12 @@ CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:--1}"
 # every batch size, so replaying a captured decode step is where the remaining
 # throughput sits. Off by default; MEMT_DECODE_GRAPH=1 turns it on.
 GRAPH_FLAGS=()
+# The numerical profile and the engine flag must agree on every rank.
+if [[ "${MEMT_NUMERICS:-auto}" == strict ]]; then
+  GRAPH_FLAGS+=(--enable-deterministic-inference)
+fi
 if [[ "${MEMT_DECODE_GRAPH:-0}" == 1 ]]; then
-  GRAPH_FLAGS=(--cuda-graph-backend-decode breakable
+  GRAPH_FLAGS+=(--cuda-graph-backend-decode breakable
                --cuda-graph-max-bs-decode "${MEMT_DECODE_GRAPH_BS:-24}")
 fi
 if [[ "${MEMT_PREFILL_GRAPH:-0}" == 1 ]]; then

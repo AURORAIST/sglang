@@ -102,42 +102,54 @@ class TenantDirectory:
         return claimed
 
 
-def _parse_inline(value):
-    keys = {}
-    for item in value.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        key, separator, tenant = item.partition("=")
-        key, tenant = key.strip(), tenant.strip()
-        if not separator or not key or not tenant:
-            raise ValueError(
-                f"{KEYS_ENV} entries must look like key=tenant, got {item!r}"
-            )
-        if keys.get(key, tenant) != tenant:
-            raise ValueError(f"Tenant key {key!r} is mapped to two tenants")
-        keys[key] = tenant
-    if not keys:
-        raise ValueError(f"{KEYS_ENV} is set but names no key")
-    return keys
+
+class Tenancy:
+    @staticmethod
+    def _parse_inline(value):
+        keys = {}
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            key, separator, tenant = item.partition("=")
+            key, tenant = key.strip(), tenant.strip()
+            if not separator or not key or not tenant:
+                raise ValueError(
+                    f"{KEYS_ENV} entries must look like key=tenant, got {item!r}"
+                )
+            if keys.get(key, tenant) != tenant:
+                raise ValueError(f"Tenant key {key!r} is mapped to two tenants")
+            keys[key] = tenant
+        if not keys:
+            raise ValueError(f"{KEYS_ENV} is set but names no key")
+        return keys
+
+    @staticmethod
+    def _parse_file(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Cannot read {KEYS_PATH_ENV} at {path}: {error}") from error
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError(f"{KEYS_PATH_ENV} must contain a non-empty JSON object")
+        return payload
+
+    @staticmethod
+    def ensure_owner(owner, authenticated, enforced):
+        """Fail when a request touches a session that belongs to another tenant.
+
+        ``authenticated`` is ``None`` only for trusted in-process callers (the
+        optimizer, tests); every HTTP path resolves a tenant first.
+        """
+        if enforced and authenticated is not None and authenticated != owner:
+            raise TenantMismatchError("Session belongs to another tenant")
+
+_parse_file = Tenancy._parse_file
+_parse_inline = Tenancy._parse_inline
+ensure_owner = Tenancy.ensure_owner
 
 
-def _parse_file(path):
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"Cannot read {KEYS_PATH_ENV} at {path}: {error}") from error
-    if not isinstance(payload, dict) or not payload:
-        raise ValueError(f"{KEYS_PATH_ENV} must contain a non-empty JSON object")
-    return payload
 
 
-def ensure_owner(owner, authenticated, enforced):
-    """Fail when a request touches a session that belongs to another tenant.
 
-    ``authenticated`` is ``None`` only for trusted in-process callers (the
-    optimizer, tests); every HTTP path resolves a tenant first.
-    """
-    if enforced and authenticated is not None and authenticated != owner:
-        raise TenantMismatchError("Session belongs to another tenant")

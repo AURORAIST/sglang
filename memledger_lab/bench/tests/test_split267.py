@@ -1,5 +1,6 @@
 import unittest
-from split267 import partition
+from split267 import Split267
+partition = Split267.partition
 class Intent(unittest.TestCase):
     def test_boundaries(self):
         w=partition(0,5,17,[(6,8,429),(14,21,200)],[(1,4),(6,11),(14,15)])

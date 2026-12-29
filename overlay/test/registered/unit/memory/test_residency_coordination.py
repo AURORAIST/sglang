@@ -373,7 +373,8 @@ def _tp_auto_eviction(rank, group):
 
 
 def _tp_atomic_admission(rank, group):
-    from sglang.srt.memory.control import execute_control
+    from sglang.srt.memory.control import Control
+    execute_control = Control.execute_control
     from sglang.srt.memory.mem.residency import ResidencyManager
     from sglang.srt.memory.runtime.state import StatePool
     from sglang.srt.memory.runtime.worker_sessions import WorkerSessions

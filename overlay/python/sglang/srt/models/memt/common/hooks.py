@@ -98,21 +98,21 @@ class MemoryHooks:
             graph.injected.add((layer, len(residual)))
 
     def setup_execution(self, *, dp_attention=False):
-        from sglang.srt.memory.runtime.features import enabled
+        from sglang.srt.memory.runtime.features import Features
+        enabled = Features.enabled
 
         self.memory_decode_graph = None
         self.dp_attention = dp_attention
         if enabled("MEMORY_DECODE_GRAPH"):
-            from sglang.srt.memory.runtime.memory_graph import (
-                MemoryDecodeGraph,
-                install_memory_capture,
-            )
+            from sglang.srt.memory.runtime.memory_graph import MemoryDecodeGraph, MemoryGraph
+            install_memory_capture = MemoryGraph.install_memory_capture
 
             self.memory_decode_graph = MemoryDecodeGraph(self)
             install_memory_capture()
 
         if enabled("QUERY_CHUNKS"):
-            from sglang.srt.memory.runtime.query_chunks import install_atomic_commit_guard
+            from sglang.srt.memory.runtime.query_chunks import QueryChunks
+            install_atomic_commit_guard = QueryChunks.install_atomic_commit_guard
 
             install_atomic_commit_guard()
         prefill, decode = enabled("PREFILL_GRAPH"), enabled("DECODE_GRAPH")
@@ -123,12 +123,12 @@ class MemoryHooks:
             eager_on_graph,
         )
 
-        from sglang.srt.memory.runtime.decode_graph import (
-            install_decode_query_guard,
-            install_dp_query_consensus,
-            install_logits_output_bridge,
-        )
-        from sglang.srt.memory.runtime.prefill_graph import install_prefill_query_guard
+        from sglang.srt.memory.runtime.decode_graph import DecodeGraph
+        install_decode_query_guard = DecodeGraph.install_decode_query_guard
+        install_dp_query_consensus = DecodeGraph.install_dp_query_consensus
+        install_logits_output_bridge = DecodeGraph.install_logits_output_bridge
+        from sglang.srt.memory.runtime.prefill_graph import PrefillGraph
+        install_prefill_query_guard = PrefillGraph.install_prefill_query_guard
 
         install_logits_output_bridge()
         if dp_attention:
@@ -155,7 +155,8 @@ class MemoryHooks:
 
     def warmup_memory(self, runner):
         """Compile actual parameters before readiness; never update state."""
-        from sglang.srt.memory.runtime.features import enabled
+        from sglang.srt.memory.runtime.features import Features
+        enabled = Features.enabled
 
         if not (enabled("NANO_COMPILE") or enabled("MEMORY_DECODE_GRAPH")):
             return

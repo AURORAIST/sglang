@@ -145,7 +145,8 @@ def test_no_ghost_service():
 
 def test_strict_gaps():
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"python"))
-    from objective import good
+    from workload import Objective
+    good = Objective.good
     r=dict(ok=True,start_ms=1.,first_token_ms=121.,output_tokens=22,gaps_ms=[50]*21)
     assert good(r)
     assert not good(dict(r,gaps_ms=[45]*20+[56]))
@@ -217,7 +218,9 @@ def test_aggregate_and_bucket_not_double_counted():
     import sys
     d=Path(__file__).resolve().parents[1]
     sys.path[:0]=[str(d/'python'),str(d)]
-    from report import action_seconds, slo_metrics
+    from report import Report
+    action_seconds = Report.action_seconds
+    slo_metrics = Report.slo_metrics
     def snap(v):
         return {"/memt/vdq":{"observed_seconds":{"d":v,"d1":v,"p0":v}}}
     assert action_seconds(snap(1.),snap(2.))==2.

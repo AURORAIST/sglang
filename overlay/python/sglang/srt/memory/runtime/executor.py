@@ -13,9 +13,15 @@ from sglang.srt.memory.runtime.state import StatePool
 from sglang.srt.memory.runtime.worker_sessions import WorkerSessions
 
 
-def _metadata_stream(device):
-    """Partition every device metadata buffer by its actual creation stream."""
-    return torch.cuda.current_stream(device) if device.type == "cuda" else None
+
+class Executor:
+    @staticmethod
+    def _metadata_stream(device):
+        """Partition every device metadata buffer by its actual creation stream."""
+        return torch.cuda.current_stream(device) if device.type == "cuda" else None
+
+_metadata_stream = Executor._metadata_stream
+
 
 
 class MemoryRuntime:

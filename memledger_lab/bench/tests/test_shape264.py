@@ -1,5 +1,6 @@
 import unittest
-from shape264 import allowed
+from shape264 import Shape264
+allowed = Shape264.allowed
 class ExactTest(unittest.TestCase):
     def test_role(self):
         for role in ['','QQ','QC','CC','U','S']:

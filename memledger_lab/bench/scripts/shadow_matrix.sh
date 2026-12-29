@@ -46,7 +46,7 @@ run_arm() {
     shift
     start_server "$OUT/logs/$label.log" "$@"
     echo "[shadow] running client: $label"
-    "$PY" python/shadow_lab.py run --url "$URL" --label "$label" --out "$OUT/$label" \
+    "$PY" python/shadow_lab.py basic run --url "$URL" --label "$label" --out "$OUT/$label" \
         --episodes "$EPISODES" --history-tokens "$HISTORY" --windows "$WINDOWS"
 }
 
@@ -59,7 +59,7 @@ run_arm shadow-off MEMT_SHADOW_KV=0
 run_arm shadow-on MEMT_SHADOW_KV=1
 
 # Generate Report
-"$PY" python/shadow_report.py --off "$OUT/shadow-off" --on "$OUT/shadow-on" \
+"$PY" python/shadow_lab.py report --off "$OUT/shadow-off" --on "$OUT/shadow-on" \
     --out "$OUT/report.html"
 
 echo "Done. Results in $OUT"

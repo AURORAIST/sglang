@@ -11,11 +11,18 @@ from sglang.srt.memory.runtime.tenancy import (
 )
 
 
+class _StubAdaptiveController:
+    def start(self):
+        return None
+
+
 class StubService:
     """The middleware only needs identity and control."""
 
     def __init__(self, directory):
         self.directory = directory
+        self.adaptive_budget = _StubAdaptiveController()
+        self.adaptive_eviction = _StubAdaptiveController()
 
     def authenticate(self, authorization, tenant_key=None):
         return self.directory.identify(authorization, tenant_key)

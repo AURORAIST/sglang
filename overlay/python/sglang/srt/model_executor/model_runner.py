@@ -91,11 +91,10 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
 )
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
-from sglang.srt.memory.allocation import (
-    allocate_memory_state,
-    finalize_memory_state,
-    mark_memory_allocation_failed,
-)
+from sglang.srt.memory.allocation import Allocation
+allocate_memory_state = Allocation.allocate_memory_state
+finalize_memory_state = Allocation.finalize_memory_state
+mark_memory_allocation_failed = Allocation.mark_memory_allocation_failed
 from sglang.srt.model_executor.cuda_graph_config import (
     cuda_graph_fully_disabled,
 )

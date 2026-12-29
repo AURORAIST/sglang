@@ -39,14 +39,20 @@ class _Pending:
     provisional: bool
 
 
-def _env_int(name: str, default: int, *, minimum: int) -> int:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    value = int(raw)
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}")
-    return value
+
+class Transfers:
+    @staticmethod
+    def _env_int(name: str, default: int, *, minimum: int) -> int:
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        value = int(raw)
+        if value < minimum:
+            raise ValueError(f"{name} must be >= {minimum}")
+        return value
+
+_env_int = Transfers._env_int
+
 
 
 class TransferRecorder:

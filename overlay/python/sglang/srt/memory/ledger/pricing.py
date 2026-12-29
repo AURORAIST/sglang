@@ -9,7 +9,7 @@ number in two places.
 
 from __future__ import annotations
 
-from sglang.srt.memory.ledger.cost import ActionCost, RESTORE, WRITEBACK
+from sglang.srt.memory.ledger.cost import ActionCost, ActionKey, RESTORE, WRITEBACK
 
 # Runtime action -> the direction whose price it corrects.
 DIRECTIONS = {
@@ -25,13 +25,16 @@ DIRECTIONS = {
 class MigrationCost:
     def __init__(self, writeback_ms: float, restore_ms: float, alpha=0.2, clip=0.25):
         self.cost = ActionCost(
-            {"m0": writeback_ms / 1000.0, "m1": restore_ms / 1000.0},
+            {
+                ActionKey(WRITEBACK): writeback_ms / 1000.0,
+                ActionKey(RESTORE): restore_ms / 1000.0,
+            },
             alpha=alpha,
             clip=clip,
         )
 
     def predict(self, direction: str) -> float:
-        key = "m0" if direction == WRITEBACK else "m1"
+        key = ActionKey(WRITEBACK if direction == WRITEBACK else RESTORE)
         return self.cost.predict(key)
 
     def observe(self, action: str, seconds: float) -> None:
@@ -39,7 +42,8 @@ class MigrationCost:
         direction = DIRECTIONS.get(action)
         if direction is None or seconds <= 0:
             return
-        self.cost.observe("m0" if direction == WRITEBACK else "m1", seconds)
+        key = ActionKey(WRITEBACK if direction == WRITEBACK else RESTORE)
+        self.cost.observe(key, seconds)
 
     def snapshot(self) -> dict:
         return self.cost.snapshot()
@@ -50,16 +54,22 @@ class MigrationCost:
 _DEFAULT: MigrationCost | None = None
 
 
-def default_migration_cost() -> MigrationCost:
-    global _DEFAULT
-    if _DEFAULT is None:
-        from sglang.srt.memory.params import Params
 
-        config = Params.from_env()
-        _DEFAULT = MigrationCost(
-            config.writeback_ms,
-            config.restore_ms,
-            alpha=config.alpha,
-            clip=config.clip,
-        )
-    return _DEFAULT
+class Pricing:
+    @staticmethod
+    def default_migration_cost() -> MigrationCost:
+        global _DEFAULT
+        if _DEFAULT is None:
+            from sglang.srt.memory.params import Params
+
+            config = Params.from_env()
+            _DEFAULT = MigrationCost(
+                config.writeback_ms,
+                config.restore_ms,
+                alpha=config.alpha,
+                clip=config.clip,
+            )
+        return _DEFAULT
+
+default_migration_cost = Pricing.default_migration_cost
+

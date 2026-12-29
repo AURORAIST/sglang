@@ -1,7 +1,9 @@
 import unittest
 from types import SimpleNamespace as Obj
-from route257 import routing
-from excess257 import split
+from route257 import Route257
+routing = Route257.routing
+from excess257 import Excess257
+split = Excess257.split
 class Cases(unittest.TestCase):
     def setUp(self):
         self.items=[Obj(rid=x) for x in ['query','commit','private','lost','missing']]

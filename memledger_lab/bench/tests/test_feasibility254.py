@@ -1,5 +1,9 @@
 import unittest
-from feasibility254 import Action,Live,assess,decide
+from feasibility254 import Feasibility254
+Action = Feasibility254.Action
+Live = Feasibility254.Live
+assess = Feasibility254.assess
+decide = Feasibility254.decide
 
 class OrderTests(unittest.TestCase):
     def test_safe_equality_and_rescue(self):

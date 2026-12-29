@@ -1,4 +1,6 @@
-from selector246 import Option, choose
+from selector246 import Selector246
+Option = Selector246.Option
+choose = Selector246.choose
 
 def test_preserve_peak_and_avoid_known_flip():
     a = Option("a",128,1,1,30000)

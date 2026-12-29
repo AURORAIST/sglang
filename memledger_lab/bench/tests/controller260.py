@@ -7,129 +7,162 @@ b=lab/'bench/tests'
 prior=lab/'results/release260/verified/resident'
 d=lab/'results/release260/paired'
 port=31604
-def get(port,endpoint):
-    with urllib.request.urlopen(f'http://127.0.0.1:{port}/memt/'+endpoint,timeout=4) as f:return json.load(f)
-def gpu():
-    return sp.check_output(['nvidia-smi','-i','4','--query-compute-apps=pid','--format=csv,noheader,nounits'],text=True,timeout=8).split()
-def wait_free():
-    for _ in range(25):
-        if not gpu():return
-        time.sleep(1)
-    raise RuntimeError('GPU 4 still has a process. No additional launch.')
-def verify(home,pid,rank):
-    for i in (pid,rank):
-        proc=Path('/proc')/str(i)
-        assert proc.stat().st_uid==os.getuid() and (proc/'cwd').resolve()==home.resolve()
-        assert (proc/'comm').read_text().startswith('sglang')
-    assert int(next(l.split()[1] for l in Path('/proc/%s/status'%rank).read_text().splitlines() if l.startswith('PPid:')))==pid
-    assert gpu()==[str(rank)]
-def start(home,cfg,marker):
-    assert cfg['CUDA_VISIBLE_DEVICES']=='4' and cfg['TP_SIZE']=='1'
-    home.mkdir(exist_ok=False);(home/'state').mkdir()
-    cfg=dict(cfg,MEMT_STATE_DIRECTORY=str(home/'state'))
-    (home/'config.json').write_text(json.dumps(cfg,indent=2))
-    assert not gpu()
-    with (home/'server.log').open('x') as f:
-        srv=sp.Popen(['bash',str(lab/'bench/scripts/start_nano.sh'),str(root.parent/'models/MemT-1.0-Nano'),
-            '--host','127.0.0.1','--log-level','warning'],cwd=home,env=dict(os.environ,**cfg),
-            stdin=sp.DEVNULL,stdout=f,stderr=sp.STDOUT,start_new_session=True)
-    (home/'pid').write_text(str(srv.pid))
-    print('launch',home.name,srv.pid,flush=True)
-    return srv
-def ready(home,proc,port,marker):
-    end=time.monotonic()+160
-    while time.monotonic()<end:
-        if proc.poll() is not None:raise RuntimeError('failed startup: '+home.name)
-        if (home/marker).is_file():
-            try:
-                if get(port,'capabilities'):break
-            except Exception:pass
-        time.sleep(2)
-    else:raise TimeoutError('service readiness')
-    rank=int((home/marker).read_text())
-    verify(home,proc.pid,rank)
-    # /capabilities can return before the startup query has retired.
-    # Require the built-in warmup to have closed and consecutive empty samples.
-    quiet=0
-    for _ in range(70):
-        stats=get(port,'stats')
-        active=stats['sessions']
-        done=any(x.startswith('warmup-') for x in stats.get('retired',{}))
-        if active and any(not x.startswith('warmup-') for x in active):
-            raise RuntimeError("unexpected non-warmup activity")
-        quiet=quiet+1 if done and not active else 0
-        if quiet>=3:break
-        time.sleep(.5)
-    else:raise TimeoutError('warmup did not settle')
-    print('ready',home.name,rank,'warmup retired',flush=True)
-    return rank
-def run():
-    cfg=json.loads((prior/'config.json').read_text())
-    assert cfg['MEMT_PORT']=='31599' and cfg['CUDA_VISIBLE_DEVICES']=='4' and cfg['TP_SIZE']=='1'
-    prior_pid=int((prior/'pid').read_text()); prior_rank=int((prior/'rank0.ready').read_text())
-    assert (prior_pid,prior_rank)==(1698989,1699199)
-    assert (b/'observe260/sitecustomize.py').is_file()
-    assert (d/'cpu.ok').exists()
-    assert hashlib.sha256((lab/'results/pause256/plan/plan.jsonl').read_bytes()).hexdigest()=='cf341e61b242d0db3d21309594b926db3fa1c80378bb9b3a813434c737651f05'
-    with socket.socket() as s:s.bind(('127.0.0.1',port))
-    trial=d/'trial';resident=d/'resident'
-    assert not trial.exists() and not resident.exists()
-    verify(prior,prior_pid,prior_rank)
-    assert not get(31599,'stats')['sessions']
-    tcfg=dict(cfg,MEMT_PORT=str(port),MEMT_TRACE260=str(trial),PYTHONPATH=str(b/'observe260')+':'+str(b))
-    tcfg.pop('MEMT_OBSERVE_256',None)
-    verify(prior,prior_pid,prior_rank)
-    assert not get(31599,'stats')['sessions']
-    proc=None
-    os.kill(prior_pid,signal.SIGTERM)
-    print('stopping idle resident %s on 4' % prior_pid,flush=True)
-    try:
-        for _ in range(75):
-            if not Path('/proc/%s'%prior_rank).exists() and not Path('/proc/%s'%prior_pid).exists():break
-            time.sleep(.5)
-        assert not Path('/proc/%s'%prior_rank).exists() and not Path('/proc/%s'%prior_pid).exists()
-        wait_free()
-        proc=start(trial,tcfg,'rank.ready')
-        rank=ready(trial,proc,port,'rank.ready')
-        for label in ('base1_target','guard1_target','guard2_target','base2_target'):
-            verify(trial,proc.pid,rank)
-            assert not get(port,'stats')['sessions']
-            (trial/'mode').write_text(label)
-            z=(trial/'server.log').stat().st_size
-            print('begin',time.time(),label,flush=True)
-            with (trial/(label+'.log')).open('x') as f:
-                r=sp.run([sys.executable,'-B',str(b/'client260.py'),str(trial),label],stdin=sp.DEVNULL,stdout=f,stderr=sp.STDOUT,timeout=265)
-            if r.returncode:raise RuntimeError(label+' failed')
-            time.sleep(.5)
-            with (trial/'server.log').open('rb') as f:
-                f.seek(z);warnings=sum(b'but the state was deleted' in l for l in f)
-            fen=json.loads((trial/(label+'.fences.json')).read_text())
-            client=json.loads((trial/(label+'.client.json')).read_text())
-            assert len(fen)==len(client['records'])==len(client['release'])==164
-            assert all(v['trace'] is not None for v in fen.values())
-            assert len(get(port,'stats')['sessions'])==0
-            ret=json.loads((trial/(label+'.retire.json')).read_text())
-            assert set(ret)==set(fen)==set(client['release'])==set(client['records'])
-            assert all(v[3] and len(v[2])==1 and v[2][0][2] for v in ret.values())
-            assert warnings==0
-            rows=[json.loads(l) for l in (trial/label/'events.jsonl').read_text().splitlines()]
-            assert len(rows)==228 and all(z['ok'] for z in rows)
-            assert sum(z['op']=='commit' for z in rows)==64
-            print('retire',label,'guard hits',sum(v[2][0][2][4] for v in ret.values()),'over80',sum((v[1]-v[0])>80e6 for v in ret.values()),flush=True)
-            print('completed',time.time(),label,client['counts'],warnings,flush=True)
-            (trial/(label+'.warnings')).write_text(str(warnings))
-    finally:
-        if proc and proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=80)
-        if Path('/proc/%s'%prior_pid).exists():raise RuntimeError('prior service still present')
-        wait_free()
-        newcfg=dict(cfg,MEMT_OBSERVE_256=str(resident))
-        new=start(resident,newcfg,'rank0.ready')
-        ready(resident,new,31599,'rank0.ready')
-        print('restored',get(31599,'capabilities').get('protocol'),flush=True)
+class Controller260:
+    Path = Path
+    b = b
+    d = d
+    fcntl = fcntl
+    hashlib = hashlib
+    json = json
+    lab = lab
+    os = os
+    port = port
+    prior = prior
+    root = root
+    signal = signal
+    socket = socket
+    sp = sp
+    sys = sys
+    time = time
+    urllib = urllib
+
+    @staticmethod
+    def get(port,endpoint):
+        with Controller260.urllib.request.urlopen(f'http://127.0.0.1:{port}/memt/'+endpoint,timeout=4) as f:return Controller260.json.load(f)
+
+    @staticmethod
+    def gpu():
+        return Controller260.sp.check_output(['nvidia-smi','-i','4','--query-compute-apps=pid','--format=csv,noheader,nounits'],text=True,timeout=8).split()
+
+    @staticmethod
+    def wait_free():
+        for _ in range(25):
+            if not Controller260.gpu():return
+            Controller260.time.sleep(1)
+        raise RuntimeError('GPU 4 still has a process. No additional launch.')
+
+    @staticmethod
+    def verify(home,pid,rank):
+        for i in (pid,rank):
+            proc=Controller260.Path('/proc')/str(i)
+            assert proc.stat().st_uid==Controller260.os.getuid() and (proc/'cwd').resolve()==home.resolve()
+            assert (proc/'comm').read_text().startswith('sglang')
+        assert int(next(l.split()[1] for l in Controller260.Path('/proc/%s/status'%rank).read_text().splitlines() if l.startswith('PPid:')))==pid
+        assert Controller260.gpu()==[str(rank)]
+
+    @staticmethod
+    def start(home,cfg,marker):
+        assert cfg['CUDA_VISIBLE_DEVICES']=='4' and cfg['TP_SIZE']=='1'
+        home.mkdir(exist_ok=False);(home/'state').mkdir()
+        cfg=dict(cfg,MEMT_STATE_DIRECTORY=str(home/'state'))
+        (home/'config.json').write_text(Controller260.json.dumps(cfg,indent=2))
+        assert not Controller260.gpu()
+        with (home/'server.log').open('x') as f:
+            srv=Controller260.sp.Popen(['bash',str(Controller260.lab/'bench/scripts/start_nano.sh'),str(Controller260.root.parent/'models/MemT-1.0-Nano'),
+                '--host','127.0.0.1','--log-level','warning'],cwd=home,env=dict(Controller260.os.environ,**cfg),
+                stdin=Controller260.sp.DEVNULL,stdout=f,stderr=Controller260.sp.STDOUT,start_new_session=True)
+        (home/'pid').write_text(str(srv.pid))
+        print('launch',home.name,srv.pid,flush=True)
+        return srv
+
+    @staticmethod
+    def ready(home,proc,port,marker):
+        end=Controller260.time.monotonic()+160
+        while Controller260.time.monotonic()<end:
+            if proc.poll() is not None:raise RuntimeError('failed startup: '+home.name)
+            if (home/marker).is_file():
+                try:
+                    if Controller260.get(port,'capabilities'):break
+                except Exception:pass
+            Controller260.time.sleep(2)
+        else:raise TimeoutError('service readiness')
+        rank=int((home/marker).read_text())
+        Controller260.verify(home,proc.pid,rank)
+        # /capabilities can return before the startup query has retired.
+        # Require the built-in warmup to have closed and consecutive empty samples.
+        quiet=0
+        for _ in range(70):
+            stats=Controller260.get(port,'stats')
+            active=stats['sessions']
+            done=any(x.startswith('warmup-') for x in stats.get('retired',{}))
+            if active and any(not x.startswith('warmup-') for x in active):
+                raise RuntimeError("unexpected non-warmup activity")
+            quiet=quiet+1 if done and not active else 0
+            if quiet>=3:break
+            Controller260.time.sleep(.5)
+        else:raise TimeoutError('warmup did not settle')
+        print('ready',home.name,rank,'warmup retired',flush=True)
+        return rank
+
+    @staticmethod
+    def run():
+        cfg=Controller260.json.loads((Controller260.prior/'config.json').read_text())
+        assert cfg['MEMT_PORT']=='31599' and cfg['CUDA_VISIBLE_DEVICES']=='4' and cfg['TP_SIZE']=='1'
+        prior_pid=int((Controller260.prior/'pid').read_text()); prior_rank=int((Controller260.prior/'rank0.ready').read_text())
+        assert (prior_pid,prior_rank)==(1698989,1699199)
+        assert (Controller260.b/'observe260/sitecustomize.py').is_file()
+        assert (Controller260.d/'cpu.ok').exists()
+        assert Controller260.hashlib.sha256((Controller260.lab/'results/pause256/plan/plan.jsonl').read_bytes()).hexdigest()=='cf341e61b242d0db3d21309594b926db3fa1c80378bb9b3a813434c737651f05'
+        with Controller260.socket.socket() as s:s.bind(('127.0.0.1',Controller260.port))
+        trial=Controller260.d/'trial';resident=Controller260.d/'resident'
+        assert not trial.exists() and not resident.exists()
+        Controller260.verify(Controller260.prior,prior_pid,prior_rank)
+        assert not Controller260.get(31599,'stats')['sessions']
+        tcfg=dict(cfg,MEMT_PORT=str(Controller260.port),MEMT_TRACE260=str(trial),PYTHONPATH=str(Controller260.b/'observe260')+':'+str(Controller260.b))
+        tcfg.pop('MEMT_OBSERVE_256',None)
+        Controller260.verify(Controller260.prior,prior_pid,prior_rank)
+        assert not Controller260.get(31599,'stats')['sessions']
+        proc=None
+        Controller260.os.kill(prior_pid,Controller260.signal.SIGTERM)
+        print('stopping idle resident %s on 4' % prior_pid,flush=True)
+        try:
+            for _ in range(75):
+                if not Controller260.Path('/proc/%s'%prior_rank).exists() and not Controller260.Path('/proc/%s'%prior_pid).exists():break
+                Controller260.time.sleep(.5)
+            assert not Controller260.Path('/proc/%s'%prior_rank).exists() and not Controller260.Path('/proc/%s'%prior_pid).exists()
+            Controller260.wait_free()
+            proc=Controller260.start(trial,tcfg,'rank.ready')
+            rank=Controller260.ready(trial,proc,Controller260.port,'rank.ready')
+            for label in ('base1_target','guard1_target','guard2_target','base2_target'):
+                Controller260.verify(trial,proc.pid,rank)
+                assert not Controller260.get(Controller260.port,'stats')['sessions']
+                (trial/'mode').write_text(label)
+                z=(trial/'server.log').stat().st_size
+                print('begin',Controller260.time.time(),label,flush=True)
+                with (trial/(label+'.log')).open('x') as f:
+                    r=Controller260.sp.run([Controller260.sys.executable,'-B',str(Controller260.b/'client260.py'),str(trial),label],stdin=Controller260.sp.DEVNULL,stdout=f,stderr=Controller260.sp.STDOUT,timeout=265)
+                if r.returncode:raise RuntimeError(label+' failed')
+                Controller260.time.sleep(.5)
+                with (trial/'server.log').open('rb') as f:
+                    f.seek(z);warnings=sum(b'but the state was deleted' in l for l in f)
+                fen=Controller260.json.loads((trial/(label+'.fences.json')).read_text())
+                client=Controller260.json.loads((trial/(label+'.client.json')).read_text())
+                assert len(fen)==len(client['records'])==len(client['release'])==164
+                assert all(v['trace'] is not None for v in fen.values())
+                assert len(Controller260.get(Controller260.port,'stats')['sessions'])==0
+                ret=Controller260.json.loads((trial/(label+'.retire.json')).read_text())
+                assert set(ret)==set(fen)==set(client['release'])==set(client['records'])
+                assert all(v[3] and len(v[2])==1 and v[2][0][2] for v in ret.values())
+                assert warnings==0
+                rows=[Controller260.json.loads(l) for l in (trial/label/'events.jsonl').read_text().splitlines()]
+                assert len(rows)==228 and all(z['ok'] for z in rows)
+                assert sum(z['op']=='commit' for z in rows)==64
+                print('retire',label,'guard hits',sum(v[2][0][2][4] for v in ret.values()),'over80',sum((v[1]-v[0])>80e6 for v in ret.values()),flush=True)
+                print('completed',Controller260.time.time(),label,client['counts'],warnings,flush=True)
+                (trial/(label+'.warnings')).write_text(str(warnings))
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=80)
+            if Controller260.Path('/proc/%s'%prior_pid).exists():raise RuntimeError('prior service still present')
+            Controller260.wait_free()
+            newcfg=dict(cfg,MEMT_OBSERVE_256=str(resident))
+            new=Controller260.start(resident,newcfg,'rank0.ready')
+            Controller260.ready(resident,new,31599,'rank0.ready')
+            print('restored',Controller260.get(31599,'capabilities').get('protocol'),flush=True)
+
 if __name__=='__main__':
     d.mkdir(parents=True,exist_ok=True)
     with (d/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        run()
+        Controller260.run()

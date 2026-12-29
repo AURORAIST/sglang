@@ -1,5 +1,8 @@
 import unittest
-from analyze261 import Axis,one,role
+from analyze261 import Analyze261
+Axis = Analyze261.Axis
+one = Analyze261.one
+role = Analyze261.role
 class Times(unittest.TestCase):
     def test_windows_and_empty_endpoints(self):
         axis=Axis([(0,10,'input',-1),(15,25,'query',0),(25,40,'commit',1)])

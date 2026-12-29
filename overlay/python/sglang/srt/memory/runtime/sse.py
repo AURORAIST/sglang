@@ -33,6 +33,12 @@ class SSEDecoder:
             raise ValueError("Truncated SSE frame")
 
 
-def event(value):
-    value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    return ("data: " + value + "\n\n").encode()
+
+class Sse:
+    @staticmethod
+    def event(value):
+        value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        return ("data: " + value + "\n\n").encode()
+
+event = Sse.event
+

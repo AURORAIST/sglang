@@ -3,3 +3,6 @@
 # is root-only: the source package memledger_lab/dataset/ is code.
 /dataset/
 memt-state/
+
+# Local experiment outputs
+memledger_lab/results/

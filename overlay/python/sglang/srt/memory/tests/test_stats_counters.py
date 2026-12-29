@@ -92,3 +92,23 @@ def test_aborted_request_is_journalled_but_not_counted():
     assert conversation["queries"] == 0
     assert conversation["queries_aborted"] == 1
     assert view["requests"]["s"][-1]["outcome"] == "aborted"
+
+
+def test_release_closes_scoped_conversation_and_final_residency_interval():
+    registry = MemoryStatsRegistry(ledger=False)
+    now = [1_000_000_000]
+    registry.scoped.clock = lambda: now[0]
+    registry.bind("s", "acme", "i1")
+    now[0] += 1_000_000_000
+    registry.record_residency("s", "matrix", 4096, tenant_id="acme", instance="i1")
+    now[0] += 3_000_000_000
+    events = registry.scoped.events
+    registry.release("s", tenant_id="acme", instance="i1")
+    registry.release("s", tenant_id="acme", instance="i1")
+
+    view = registry.get_stats()["ledger"]
+    assert registry.scoped.events == events + 1
+    conversation = view["conversations"]["s"]
+    assert conversation["closed"] is True
+    assert conversation["residency"]["matrix"]["byte_s"] == 4096 * 3
+    assert "s" in registry.retired

@@ -5,8 +5,15 @@ neither its lists nor the tenant ledger. Only dispatch consumes opportunities.
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from math import inf
-from time import perf_counter_ns
+from math import inf, isfinite
+from time import monotonic_ns, perf_counter_ns
+
+
+from .execution_cost import ExecutionCost
+from .execution_window import ExecutionOptions, ExecutionWindow, WindowCostError, tail_score, tail_window, window_cost
+from .terminal_delivery import TerminalDelivery
+from .tail_preview import TailScoring
+from sglang.srt.memory.ledger.cost import PUBLISH, ActionKey
 
 
 @dataclass(frozen=True)
@@ -25,13 +32,21 @@ class Head:
     dependent: object = None
     forecast: float = inf
     budget: float = .120
+    decoding: bool = False
 
 
-class ServicePlanner:
+class ServicePlanner(TailScoring):
     def __init__(self, policy):
         import os
         self.audit_capacity = os.environ.get("MEMT_VDQ_AUDIT_CAPACITY") == "1"
+        self.decision_trace = None
+        self.retry_slot_conflict = os.environ.get("MEMT_EXPERIMENT_RETRY_SLOT") == "1"
         self.p = policy
+        self.delivery = None
+        self.execution_window = None
+        # Bind L1 to the immutable profile once. Changing the L2 execution
+        # window must not silently grant permission to evict private KV.
+        self.reclaim_policy = None
         self.missed = {}
         self.failed = set()
         self.last_score = {}
@@ -47,14 +62,186 @@ class ServicePlanner:
         self.token_counts = {}
         self._time = 0
         self.prepared = {}
+        # Local monotonic clocks, kept apart from the policy's age origin.
+        self.window_times = {}
+        self.prepared_ingress = False
+        self.receive_retry = False
+        self.preview_prefix = None
+        self._merged_writes = ()
+        self._window_page = self._window_capacity = None
+        self.receive_pending = False
+        self.prepared_yielded = set()
         self.published_seconds = Counter()
         self.protected_collisions = 0
         self.force_decode = 0
+        self.admission_waits = {}
 
-    def prepared_at(self, rid, start):
+    def bind_runtime(self, scheduler, *, environment=None, options=None):
+        """Bind execution features once, after the native scheduler has its pool settings."""
+        import os
+        from sglang.srt.memory.runtime.features import enabled
+
+        env = os.environ if environment is None else environment
+        if options is None:
+            options = ExecutionOptions.from_env(env)
+        observe = enabled("TERMINAL_HANDOFF", environment=env)
+        self.retry_slot_conflict = False
+        if not (options.window or options.retry_slot or options.pressure_only
+                or options.inline_retirement or observe):
+            return None
+        can_confirm = (scheduler.ps.attn_tp_size == 1 and not scheduler.enable_overlap
+                       and not getattr(scheduler, "enable_overlap_mlx", False)
+                       and scheduler.memory.retain_kv)
+        compatible = (can_confirm and not scheduler.enable_lora and not scheduler.enable_hicache_storage
+                      and scheduler.server_args.chunked_prefill_size in (-1, None, 0))
+        self.retry_slot_conflict = compatible and options.retry_slot
+        if options.pressure_only:
+            self.reclaim_policy = ExecutionWindow(pressure_only=True)
+        if compatible and options.window:
+            self.execution_window = ExecutionWindow(
+                commit=options.commit_tokens, query=options.query_tokens, shared_only=True,
+                pressure_only=options.pressure_only, prepare_guard=options.prepared_ingress)
+            self._merged_writes = getattr(scheduler.memory, "_merged_commit", ())
+            self._window_page = getattr(scheduler, "page_size", None)
+            self._window_capacity = getattr(scheduler, "max_prefill_tokens", None)
+            cache = getattr(scheduler, "tree_cache", None)
+            streaming = cache if hasattr(cache, "peek_query_prefix_len") else getattr(cache, "session", None)
+            # Rely on native session ownership. Never run a mutating match for a quote.
+            if not getattr(cache, "swa_reprefill_tail_tokens", lambda: 0)():
+                self.preview_prefix = getattr(streaming, "peek_query_prefix_len", None)
+            args = scheduler.server_args
+            self.prepared_ingress = (options.prepared_ingress and
+                all(getattr(args, k, 1) == 1 for k in ("tp_size","pp_size","dp_size")) and
+                not getattr(args, "enable_dp_attention", False))
+        if observe and not can_confirm:
+            raise ValueError("Terminal handoff requires retained, non-overlap TP1")
+        inline = compatible and options.inline_retirement
+        if inline or observe:
+            self.delivery = TerminalDelivery()
+            self.delivery.inline_retirement = inline
+        return self.delivery
+
+    def allow_kv_reclaim(self, denial):
+        return self.reclaim_policy is None or self.reclaim_policy.allow_reclaim(denial)
+
+    def runtime_policy(self):
+        from dataclasses import asdict
+        from sglang.srt.memory.runtime.features import (
+            admission_queue_limit,
+            restore_admission_timeout_ms,
+            restore_concurrency_limit,
+            restore_tenant_fair,
+        )
+        return dict(window=asdict(self.execution_window) if self.execution_window else None,
+                    kv_pressure_only=bool(self.reclaim_policy and self.reclaim_policy.pressure_only),
+                    prepared_ingress=self.prepared_ingress, receive_retry=self.receive_retry,
+                    prefix_preview=self.preview_prefix is not None,
+                    retry_slot=self.retry_slot_conflict,
+                    handoff=bool(self.delivery and self.delivery.enabled),
+                    inline=bool(self.delivery and self.delivery.inline_retirement),
+                    retirements=dict(self.delivery.counts) if self.delivery else {},
+                    admission=dict(
+                        restore_concurrency=restore_concurrency_limit(),
+                        restore_tenant_fair=restore_tenant_fair(),
+                        timeout_ms=restore_admission_timeout_ms(),
+                        max_waiting=admission_queue_limit(),
+                    ))
+
+    def prepared_at(self, rid, start, *, enqueued_ns=None):
+        """A successful control operation is a hint, never a capacity grant."""
         self.prepared[rid] = start
-        while len(self.prepared) > 8192:
-            self.prepared.pop(next(iter(self.prepared)))
+        self.prepared_yielded.discard(rid)
+        self.receive_pending = self.prepared_ingress
+        sent = (enqueued_ns / 1e9 if type(enqueued_ns) is int
+                and 0 < enqueued_ns <= round(start * 1e9) else None)
+        self.window_times[rid] = (sent, start, None)
+        while len(self.window_times) > 8192:
+            stale = next(iter(self.window_times))
+            self.window_times.pop(stale)
+            self.prepared.pop(stale, None)
+            self.prepared_yielded.discard(stale)
+
+    def native_entry(self, rid, when):
+        item = self.window_times.get(rid)
+        if item is not None and item[2] is None and when >= item[1]:
+            self.window_times[rid] = (item[0], item[1], when)
+
+    def _pending_hint(self, scheduler, stamp):
+        window = self.execution_window
+        if not self.prepared_ingress or window is None or not self.prepared:
+            return None
+        records = scheduler.memory.runtime.worker_sessions.requests
+        return window.preparing(self.prepared, records, scheduler.waiting_queue, stamp / 1e9)
+
+    def defer_for_prepared(self, scheduler):
+        """At most one discretionary turn. Never displace a native continuation."""
+        if (not self.receive_pending or not getattr(scheduler, "waiting_queue", None)
+                or getattr(scheduler, "chunked_req", None) is not None):
+            return False
+        hint = self._pending_hint(scheduler, monotonic_ns())
+        if hint is None or hint[0] in self.prepared_yielded:
+            return False
+        self.prepared_yielded.add(hint[0])
+        self.counters["prepared_yields"] += 1
+        return True
+
+    def receive_prepared(self, scheduler):
+        """Offer one bounded native receive before committing to a prefill.
+
+        A successful control-plane request authorizes no admission, eviction
+        or reuse. Only the regular data-plane handler may enqueue the query.
+        Never sleep for the arrival of a request that we have not observed.
+        """
+        if not self.receive_pending:
+            return
+        w = self.execution_window
+        if (not self.prepared_ingress or w is None or scheduler.gracefully_exit
+                or scheduler._engine_paused):
+            self.receive_pending = False
+            return
+        if scheduler.chunked_req is None and not scheduler.waiting_queue:
+            # Normal idle receive already runs before this hook. Keep the
+            # prepared marker for the first active turn.
+            return
+        receiver = scheduler.request_receiver
+        if (receiver.scripted_scheduler_hook is not None or receiver.input_blocker is not None
+                or receiver.recv_skipper is not None or receiver.max_recv_per_poll >= 0):
+            return
+        stamp = monotonic_ns()
+        hint = self._pending_hint(scheduler, stamp)
+        if hint is None:
+            self.receive_pending = False
+            return
+        rid, start = hint
+        # Round down: no extra 1ms poll is granted at the end of the lease.
+        remaining = w.prepare_ns - (stamp - round(start * 1e9))
+        budget = min(3, max(0, remaining // 1_000_000))
+        # Native TP1 socket. Poll never consumes or reorders a message. The
+        # regular receiver still processes RPCs, cancellations and all tenants.
+        deadline = min(stamp + 3_000_000, round(start*1e9) + w.prepare_ns)
+        probe = getattr(scheduler, "_memt_ingress_probe", None)
+        for attempt in range(2 if self.receive_retry else 1):
+            if attempt:
+                stamp = monotonic_ns()
+                budget = (deadline - stamp) // 1_000_000
+                if (budget <= 0 or scheduler.gracefully_exit or scheduler._engine_paused
+                        or self._pending_hint(scheduler, stamp) != hint):
+                    break
+                self.counters["prepared_repolls"] += 1
+            ready = receiver.recv_from_tokenizer.poll(timeout=budget)
+            poll_end = monotonic_ns()
+            incoming = receiver.recv_requests() if ready else []
+            if incoming:
+                scheduler.process_input_requests(incoming)
+            hit = any(r.rid == rid for r in scheduler.waiting_queue)
+            self.counters["prepared_receives"] += 1
+            self.counters["prepared_enqueued"] += int(hit)
+            if probe is not None:
+                probe(rid, stamp, int(budget), poll_end, monotonic_ns(), len(incoming), hit)
+            if hit or not incoming:
+                break
+        # A hit for one request must not erase another live preparation.
+        self.receive_pending = self._pending_hint(scheduler, monotonic_ns()) is not None
 
     def control_sample(self, queue):
         # Rank zero is authoritative for the control plane wall clock.
@@ -62,30 +249,58 @@ class ServicePlanner:
         timed = {}
         for r in queue:
             start = self.prepared.pop(r.rid,None)
+            self.prepared_yielded.discard(r.rid)
             if start is not None:
                 timed[r.rid] = start
         published, self.published_seconds = self.published_seconds, Counter()
-        return (timed, dict(published), p.actions.predict("cp"))
+        return (timed, dict(published), p.actions.predict(ActionKey(PUBLISH)))
 
     def settle_control(self, sample, stamp):
         timed, published, publish_price = sample
         p = self.p
-        p.actions.predictions["cp"] = publish_price
+        p.actions.set(ActionKey(PUBLISH), publish_price)
         for rid,t in timed.items():
             if rid in p.arrival:
                 p.arrival[rid] = min(t,stamp)
                 if p.guard is not None:
                     p.guard.arrival[rid] = p.arrival[rid]
+        fairness = getattr(p, "fairness", None)
         for k,dt in published.items():
             self.record(k,"publish",dt)
             p.ledger.charge(k,dt,stamp)
+            if fairness is not None:
+                fairness.note_resource(k, "publish_s", dt, stamp)
 
     def forget(self, rid):
+        self.window_times.pop(rid, None)
         self.prepared.pop(rid, None)
+        self.prepared_yielded.discard(rid)
         self.missed.pop(rid, None)
         self.dispatched.discard(rid)
         self.failed.discard(rid)
         self.token_counts.pop(rid, None)
+        self.admission_waits.pop(rid, None)
+
+    def note_admission(self, rid, *, session=None, info=None):
+        """Remember how long a prepared request waited for capacity.
+
+        The tokenizer holds capacity-refused requests before forwarding them,
+        so the scheduler's queue alone cannot price that wait. The metadata is
+        attached when prepare lands and mirrored into the decision trace.
+        """
+        if not isinstance(rid, str) or not isinstance(info, dict):
+            return
+        record = dict(info)
+        if session is not None:
+            record["session"] = session
+        self.admission_waits.pop(rid, None)
+        self.admission_waits[rid] = record
+        while len(self.admission_waits) > 4096:
+            self.admission_waits.pop(next(iter(self.admission_waits)))
+        trace = self.decision_trace
+        if trace is not None:
+            fields = {key: value for key, value in record.items() if key != "session"}
+            trace.admission(rid=rid, session=session, **fields)
 
     def record(self, tenant, item, value):
         self.usage[tenant][item] += value
@@ -101,6 +316,13 @@ class ServicePlanner:
         self.token_counts[rid] = n
         first = rid not in p.last_token
         start = p.arrival.get(rid, now) if first else p.last_token[rid]
+        if p.params.objective == "tail":
+            stats = self.service[p.tenant(req)]
+            key = "first" if first else "gaps"
+            stats[key] += 1
+            stats[key + "_max_s"] = max(stats[key + "_max_s"], now-start)
+            p.last_token[rid] = now
+            return
         bound = (p.params.first_ms(req) if first else p.params.gap_ms) / 1000
         stats = self.service[p.tenant(req)]
         stats["first" if first else "gaps"] += 1
@@ -120,7 +342,7 @@ class ServicePlanner:
         return (kind, len(reqs), bucket(sum(lengths)), bucket(max(lengths, default=0)))
 
     def observe_extend(self, batch, seconds):
-        if seconds <= 0 or not batch.reqs:
+        if not isfinite(seconds) or seconds <= 0 or not batch.reqs:
             return
         key = self._shape(batch.reqs, getattr(batch, "extend_lens", None))
         n, old = self.batches.get(key, (0, seconds))
@@ -137,7 +359,7 @@ class ServicePlanner:
             fee = p.predict_cost_s(r)
             external = p.quotes.get(r.rid, {}).get("seconds", 0.)
             if p.is_commit(r):
-                external += p.actions.predict("cp")
+                external += p.actions.predict(ActionKey(PUBLISH))
             setup += external
             compute += max(0., fee-external)
         n, fitted = self.batches.get(self._shape(reqs), (0, 0.))
@@ -147,15 +369,13 @@ class ServicePlanner:
     def decode(self, width):
         if not width:
             return 0.
-        name = "d"+str(width)
-        a = self.p.actions
-        return a.predict(name if a.observed.get(name) else "d")
+        return self.p.actions.predict_decode(width)
 
     def begin(self):
         self.plan = None
         self.pending = {}
 
-    def _heads(self, queue, live, taken, skip, now):
+    def _heads(self, queue, live, taken, skip, now, *, decoding=False):
         p = self.p
         cfg = p.params
         occupied = [*live, *taken]
@@ -193,6 +413,16 @@ class ServicePlanner:
             sid = p._session(r)
             start = p.arrival.get(r.rid, now)
             cost = p.predict_cost_s(r)
+            if cfg.objective == "tail":
+                external = quote.get("seconds", 0.)
+                if (not isfinite(cost) or cost < 0 or not isfinite(start)
+                        or not isfinite(external) or external < 0):
+                    self.counters["invalid_head_cost"] += 1
+                    continue
+                out.append(Head(r, k, sid, start, inf, cost, p.is_commit(r), victim,
+                                self._spent(k, now), self.missed.get(r.rid, 0) >= cfg.max_deferrals,
+                                False, budget=inf, decoding=decoding))
+                continue
             limit = p.chain_start(r, now)
             budget = (cfg.ttft_ms if p.is_commit(r) else cfg.first_ms(r))/1000.
             deadline = min(start+budget, limit+cost)
@@ -227,7 +457,25 @@ class ServicePlanner:
         decay = 0.5**(dt/ledger.halflife_s) if ledger.halflife_s > 0 else 1.
         return ledger.value.get(tenant, 0.)*decay/self.p.params.tenant_weights.get(tenant, 1.)
 
+    def preview_tail(self, heads, live, selected, now, *, allow_decode,
+                     last_forward_was_extend, execution_window=None,
+                     preview_prefix=None, merged_writes=(), page=None,
+                     capacity=None, window_times=None, decoding=None):
+        """Explicit offline preview on prefiltered heads. No admission or dispatch."""
+        from .tail_preview import TailPreview
+        preview = TailPreview(
+            self, last_forward_was_extend=last_forward_was_extend,
+            execution_window=execution_window, preview_prefix=preview_prefix,
+            merged_writes=merged_writes, page=page, capacity=capacity,
+            window_times=window_times)
+        if decoding is not None:
+            from dataclasses import replace
+            heads = [replace(h, decoding=decoding) for h in heads]
+        return preview.compare(heads, live, selected, now, allow_decode=allow_decode)
+
     def _select(self, heads, live, selected, now, allow_decode):
+        if self.p.params.objective == "tail":
+            return self._tail(heads, live, selected, now, allow_decode)
         if self.p.params.objective == "joint218":
             return self._select218(heads, live, selected, now, allow_decode)
         return self._slo_first(heads, live, selected, now, allow_decode)
@@ -457,16 +705,26 @@ class ServicePlanner:
             choices.append(None)
         return min(choices,key=loss)
 
-    def candidates(self, queue, live, adder, *, allow_decode=True, ready=None):
+    def configure_decision_trace(self, *, run_id=None, capacity=1024, sink=None):
+        """Attach at a scan boundary. None disables tracing; drain before replacement."""
+        from .decision_trace import DecisionTrace
+        self.decision_trace = None if run_id is None else DecisionTrace(
+            run_id=run_id, capacity=capacity, sink=sink)
+        return self.decision_trace
+
+    def candidates(self, queue, live, adder, *, allow_decode=True, ready=None, decoding=False):
         """Yield a suggestion, then inspect what the native adder actually accepted."""
         self.begin()
+        trace = self.decision_trace
+        if trace is not None:
+            trace.begin()
         skip = set()
         now = self.p.now()
         first = True
         while True:
             start = perf_counter_ns()
             selected = list(adder.can_run_list)
-            heads = self._heads(queue, live, selected, skip, now)
+            heads = self._heads(queue, live, selected, skip, now, decoding=decoding)
             if ready is not None:
                 heads = [h for h in heads if ready(h.req)]
             if first:
@@ -475,7 +733,20 @@ class ServicePlanner:
             if not heads:
                 self._elapsed(start)
                 return
+            if trace is not None:
+                admission = {
+                    h.req.rid: self.admission_waits[h.req.rid]
+                    for h in heads
+                    if h.req.rid in self.admission_waits
+                }
+                trace.snapshot(
+                    heads, live, selected, allow_decode,
+                    adder=adder, admission=admission or None,
+                )
             choice = self._select(heads, live, selected, now, allow_decode)
+            if trace is not None:
+                trace.proposed(choice, perf_counter_ns() - start,
+                               score=self.last_score if self.p.params.objective == "tail" else None)
             self._elapsed(start)
             if choice is None:
                 self.p.vetoes += 1
@@ -540,6 +811,7 @@ class ServicePlanner:
 
     def snapshot(self):
         return dict(counters=dict(self.counters),last=self.last,waiting=len(self.missed),
+                    runtime_policy=self.runtime_policy(),
                     objective=self.p.params.objective, last_score=self.last_score,
                     slo_profile=self.p.params.slo_profile, ttft_base_ms=self.p.params.ttft_ms,
                     gap_ms=self.p.params.gap_ms,
@@ -562,7 +834,6 @@ class ServicePlanner:
         now = p.now()
         key = (requester, instance)
         start, tries = self.wait_since.get(key, (now, 0))
-        deadline = p.params.ttft_ms/1000.
         window = p.params.window_ms/1000.
         live = list(getattr(getattr(scheduler,"running_batch",None),"reqs",()) or ())
         waiting = list(getattr(scheduler,"waiting_queue",()) or ())
@@ -570,6 +841,37 @@ class ServicePlanner:
         restoring = requester in manager.cold
         restore = p.transfers.predict(RESTORE)
         write = p.transfers.predict(WRITEBACK)
+        adaptive_wb = getattr(policy, "adaptive_writeback_scale", None)
+        adaptive_fair = getattr(policy, "adaptive_fairness_scale", None)
+        adaptive_prot = getattr(policy, "adaptive_protection", None)
+        adaptive_ping = getattr(policy, "adaptive_pingpong_penalty", None)
+        if p.params.objective == "tail":
+            # Rank only legal, common victims. A current replica avoids write-back.
+            # A due victim must be restored before its queued work can run.
+            d = self.decode(len(live))
+            active = [max(0., now - p.last_token.get(r.rid, p.arrival.get(r.rid, now)))
+                      for r in live if not p.is_commit(r)]
+            jobs = [(p._session(r), max(0., now-p.arrival.get(r.rid, now))+p.predict_cost_s(r))
+                    for r in waiting]
+            def service_order(item):
+                sid, _, version = item
+                replica = manager.replicas.get(sid)
+                physical = (0. if replica and replica[1] == version else write)
+                physical += restore if restoring else 0.
+                delays = [now-start+physical]
+                delays.extend(age + physical + d for age in active)
+                delays.extend(age + physical + (restore if sid == k else 0.) for k, age in jobs)
+                return (*tail_score(delays), physical,
+                        -self._spent(p._tenant_of(sid), now))
+            victim = min(common, key=service_order)
+            burden = service_order(victim)[2]
+            bounded = tries < p.params.max_deferrals and now-start < window
+            wait = max([now-start] + [v for _,v in jobs])
+            oldest = max(active, default=0.)
+            first_move = max(oldest+burden+d, wait+burden)
+            first_decode = max(oldest+d, wait+d+burden)
+            return victim, bool(active and bounded and first_decode < first_move), start, tries, burden
+        deadline = p.params.ttft_ms/1000.
         if p.params.objective != "joint218":
             # Physical blocking is write-back (if needed) plus current restore.
             # Neither a debt nor a hypothetical later reuse spends link time now.
@@ -593,15 +895,27 @@ class ServicePlanner:
                 sid, _, version = item
                 replica = manager.replicas.get(sid)
                 wb = 0. if replica and replica[1]==version else write
+                if wb and callable(adaptive_wb):
+                    wb *= adaptive_wb()
                 physical = wb + (restore if restoring else 0.)
                 affected = sum(physical > slack+1e-9 for slack in limits)
                 latest = next_start.get(sid,inf)
                 affected += int(now <= latest and now+physical+restore > latest+1e-9)
                 tenant = p._tenant_of(sid)
                 debt = policy.balance.get(tenant,0.) if policy.raw else 0.
+                if callable(adaptive_prot):
+                    protection = adaptive_prot(sid, restore)
+                else:
+                    protection = min(restore,max(0.,debt)/5)
+                    if callable(adaptive_fair):
+                        protection *= adaptive_fair()
                 reuse = 1. if sid in due else policy._weight(sid)
-                return (affected, min(restore,max(0.,debt)/5),
-                        -self._spent(tenant,now), physical+reuse*restore, physical)
+                penalty = (
+                    adaptive_ping(sid, restore) if callable(adaptive_ping) else 0.
+                )
+                return (affected, protection,
+                        -self._spent(tenant,now), physical+reuse*restore+penalty,
+                        physical)
             victim = min(common,key=rank)
             burden = rank(victim)[-1]
             bounded = tries < p.params.max_deferrals and now-start < min(window,deadline)
@@ -612,12 +926,28 @@ class ServicePlanner:
             session, _, version = item
             replica = manager.replicas.get(session)
             wb = 0. if replica and replica[1]==version else write
+            if wb and callable(adaptive_wb):
+                wb *= adaptive_wb()
             tenant = p._tenant_of(session)
             debt = policy.balance.get(tenant,0.) if policy.raw else 0.
-            damage = min(restore, max(0.,debt)/5)
+            if callable(adaptive_prot):
+                damage = adaptive_prot(session, restore)
+            else:
+                damage = min(restore, max(0.,debt)/5)
+                if callable(adaptive_fair):
+                    damage *= adaptive_fair()
             reuse = 1. if session in due else policy._weight(session)
             return (wb+reuse*restore+damage, -self._spent(tenant,now))
-        victim = min(common,key=price)
+
+        def priority(item):
+            session = item[0]
+            base, spent = price(item)
+            penalty = (
+                adaptive_ping(session, restore) if callable(adaptive_ping) else 0.
+            )
+            return (base+penalty, spent)
+
+        victim = min(common,key=priority)
         burden = price(victim)[0] + (restore if restoring else 0.)
         d = self.decode(len(live))
         remaining = min((p.last_token.get(r.rid,now)+p.params.gap_ms/1000.-now-d

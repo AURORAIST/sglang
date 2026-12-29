@@ -1,7 +1,8 @@
 """State collector to bridge Resource State Ledger and Cost Ledger."""
 
 from typing import Any, Dict, Optional, Tuple
-from sglang.srt.memory.control import audit_state
+from sglang.srt.memory.control import Control
+audit_state = Control.audit_state
 from sglang.srt.ledger.events.schema import ResourceLifecycle, ResourceType
 
 class StateCollector:

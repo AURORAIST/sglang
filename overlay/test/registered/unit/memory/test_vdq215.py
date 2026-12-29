@@ -4,9 +4,12 @@ import pytest
 import torch
 
 from sglang.srt.memory.params import Params
-from sglang.srt.memory.planning import Forecast, validate_plan, collect_pages
+from sglang.srt.memory.planning import Forecast, Planning
+validate_plan = Planning.validate_plan
+collect_pages = Planning.collect_pages
 from sglang.srt.memory.scheduler.vdq import VdqScheduler
-from sglang.srt.memory.adapters import batch_action
+from sglang.srt.memory.adapters import Adapters
+batch_action = Adapters.batch_action
 from sglang.srt.memory.runtime.control import WorkerControl
 from sglang.srt.memory.protocol import SessionError
 

@@ -7,11 +7,9 @@ from pathlib import Path
 import pytest
 
 from sglang.srt.memory.host import MemoryHost
-from sglang.srt.memory.policy import (
-    IdentityPolicy,
-    register_memory_policy,
-    resolve_policy,
-)
+from sglang.srt.memory.policy import IdentityPolicy, Policy
+register_memory_policy = Policy.register_memory_policy
+resolve_policy = Policy.resolve_policy
 
 MEMORY_DIR = Path(__file__).resolve().parents[4] / "python" / "sglang" / "srt" / "memory"
 

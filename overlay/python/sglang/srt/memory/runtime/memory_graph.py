@@ -115,96 +115,108 @@ class MemoryDecodeGraph:
         self.replays += 1
 
 
-def replay_slots(runtime, capacity):
-    """Resolve live rows on the host; no device reads or cached session IDs."""
-    values = [-1] * capacity
-    pool_capacity = next(iter(runtime.pool.storage.values())).shape[0]
-    for sample in runtime.plan.samples:
-        if (
-            not sample.decode
-            or sample.request.operation != "query"
-            or sample.stop != sample.start + 1
-        ):
-            raise RuntimeError("Non-query entered memory decode replay")
-        record = runtime.worker_sessions.requests[sample.request.rid]
-        if record.complete:
-            raise RuntimeError("Retired request entered memory replay")
-        if sample.start < 0 or sample.start >= capacity:
-            raise RuntimeError("Live rows exceed memory graph capacity")
-        if runtime.worker_sessions.memory_read[sample.request.session]:
-            slot = record.slot
-            if not 0 <= slot < pool_capacity:
-                raise RuntimeError("Invalid live memory slot")
-            values[sample.start] = slot
-    return tuple(values)
 
+class MemoryGraph:
+    @staticmethod
+    def replay_slots(runtime, capacity):
+        """Resolve live rows on the host; no device reads or cached session IDs."""
+        values = [-1] * capacity
+        pool_capacity = next(iter(runtime.pool.storage.values())).shape[0]
+        for sample in runtime.plan.samples:
+            if (
+                not sample.decode
+                or sample.request.operation != "query"
+                or sample.stop != sample.start + 1
+            ):
+                raise RuntimeError("Non-query entered memory decode replay")
+            record = runtime.worker_sessions.requests[sample.request.rid]
+            if record.complete:
+                raise RuntimeError("Retired request entered memory replay")
+            if sample.start < 0 or sample.start >= capacity:
+                raise RuntimeError("Live rows exceed memory graph capacity")
+            if runtime.worker_sessions.reads_physical(sample.request):
+                slot = record.slot
+                if not 0 <= slot < pool_capacity:
+                    raise RuntimeError("Invalid live memory slot")
+                values[sample.start] = slot
+        return tuple(values)
 
-def _graph_segments(runner):
-    """Per-bucket segment counts for the capture log, or None if unavailable.
+    @staticmethod
+    def _graph_segments(runner):
+        """Per-bucket segment counts for the capture log, or None if unavailable.
 
-    These are private backend attributes read only to report what was captured.
-    A dependency that renames them must not abort a worker over a log line, so
-    unlike the ownership checks above this one degrades instead of raising.
-    """
-    try:
-        return [len(graph._segments) for graph in runner.backend._graphs.values()]
-    except AttributeError:
-        return None
+        These are private backend attributes read only to report what was captured.
+        A dependency that renames them must not abort a worker over a log line, so
+        unlike the ownership checks above this one degrades instead of raising.
+        """
+        try:
+            return [len(graph._segments) for graph in runner.backend._graphs.values()]
+        except AttributeError:
+            return None
 
-
-def install_memory_capture():
-    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
-        DecodeCudaGraphRunner,
-    )
-
-    if getattr(DecodeCudaGraphRunner.capture_one_shape, "_memt_memory_capture", False):
-        return
-    native_capture = DecodeCudaGraphRunner.capture_one_shape
-    native_load = DecodeCudaGraphRunner.load_batch
-
-    @wraps(native_capture)
-    def capture(self, *args, **kwargs):
-        hooks = getattr(self.model_runner.model, "_memory_hooks", None)
-        manager = getattr(hooks, "memory_decode_graph", None)
-        if manager is None:
-            return native_capture(self, *args, **kwargs)
-        native_model = getattr(self.model_runner.model, "model", None)
-        pinned = getattr(native_model, "_pin_decode_graph_owners", False)
-        owners = getattr(native_model, "_decode_graph_tensor_owners", ())
-        owners_before = len(owners)
-        with manager.capture(self):
-            result = native_capture(self, *args, **kwargs)
-        retained = len(owners) - owners_before
-        # DSV4 exposes ownership through its model instance flag. Qwen does not
-        # use this API and retains its graph inputs through native ownership.
-        if hasattr(native_model, "_pin_decode_graph_owners") and not pinned:
-            raise RuntimeError("Native decode tensor ownership is disabled")
-        if pinned and retained < len(native_model.layers):
-            raise RuntimeError(
-                "Decode capture did not retain every native layer's tensor owners"
-            )
-        if manager.prepared != manager.injected:
-            raise RuntimeError("Memory capture left an unconsumed residual")
-        logging.getLogger(__name__).info(
-            "MemT memory decode captured: local buckets=%s, graph segments=%s, native tensor owners=%d",
-            sorted(manager.capture_buckets),
-            _graph_segments(self),
-            retained,
+    @staticmethod
+    def install_memory_capture():
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
         )
-        return result
 
-    @wraps(native_load)
-    def load(self, batch, *args, **kwargs):
-        result = native_load(self, batch, *args, **kwargs)
-        hooks = getattr(self.model_runner.model, "_memory_hooks", None)
-        manager = getattr(hooks, "memory_decode_graph", None)
-        if manager is not None:
-            runtime = self.model_runner.model.memt_runtime
-            if runtime.plan is None:
-                raise RuntimeError("Memory replay requires an active lifecycle")
-            manager.upload(runtime)
-        return result
+        if getattr(DecodeCudaGraphRunner.capture_one_shape, "_memt_memory_capture", False):
+            return
+        native_capture = DecodeCudaGraphRunner.capture_one_shape
+        native_load = DecodeCudaGraphRunner.load_batch
 
-    capture._memt_memory_capture = True
-    DecodeCudaGraphRunner.capture_one_shape = capture
-    DecodeCudaGraphRunner.load_batch = load
+        @wraps(native_capture)
+        def capture(self, *args, **kwargs):
+            hooks = getattr(self.model_runner.model, "_memory_hooks", None)
+            manager = getattr(hooks, "memory_decode_graph", None)
+            if manager is None:
+                return native_capture(self, *args, **kwargs)
+            native_model = getattr(self.model_runner.model, "model", None)
+            pinned = getattr(native_model, "_pin_decode_graph_owners", False)
+            owners = getattr(native_model, "_decode_graph_tensor_owners", ())
+            owners_before = len(owners)
+            with manager.capture(self):
+                result = native_capture(self, *args, **kwargs)
+            retained = len(owners) - owners_before
+            # DSV4 exposes ownership through its model instance flag. Qwen does not
+            # use this API and retains its graph inputs through native ownership.
+            if hasattr(native_model, "_pin_decode_graph_owners") and not pinned:
+                raise RuntimeError("Native decode tensor ownership is disabled")
+            if pinned and retained < len(native_model.layers):
+                raise RuntimeError(
+                    "Decode capture did not retain every native layer's tensor owners"
+                )
+            if manager.prepared != manager.injected:
+                raise RuntimeError("Memory capture left an unconsumed residual")
+            logging.getLogger(__name__).info(
+                "MemT memory decode captured: local buckets=%s, graph segments=%s, native tensor owners=%d",
+                sorted(manager.capture_buckets),
+                _graph_segments(self),
+                retained,
+            )
+            return result
+
+        @wraps(native_load)
+        def load(self, batch, *args, **kwargs):
+            result = native_load(self, batch, *args, **kwargs)
+            hooks = getattr(self.model_runner.model, "_memory_hooks", None)
+            manager = getattr(hooks, "memory_decode_graph", None)
+            if manager is not None:
+                runtime = self.model_runner.model.memt_runtime
+                if runtime.plan is None:
+                    raise RuntimeError("Memory replay requires an active lifecycle")
+                manager.upload(runtime)
+            return result
+
+        capture._memt_memory_capture = True
+        DecodeCudaGraphRunner.capture_one_shape = capture
+        DecodeCudaGraphRunner.load_batch = load
+
+_graph_segments = MemoryGraph._graph_segments
+install_memory_capture = MemoryGraph.install_memory_capture
+replay_slots = MemoryGraph.replay_slots
+
+
+
+
+

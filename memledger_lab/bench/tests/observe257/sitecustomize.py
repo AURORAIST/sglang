@@ -9,7 +9,8 @@ if os.environ.get('MEMT_TRACE257'):
             self.loader.exec_module(module)
             loop=module.Scheduler.event_loop_normal
             def observe(s,*args,**kwargs):
-                from route257 import install
+                from route257 import Route257
+                install = Route257.install
                 install(s,Path(os.environ['MEMT_TRACE257']))
                 return loop(s,*args,**kwargs)
             module.Scheduler.event_loop_normal=observe

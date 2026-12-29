@@ -63,74 +63,102 @@ class _CommitYieldPlan:
     batch_to_run: Any = None
 
 
-def _is_memt_request(req: Any) -> bool:
-    rid = getattr(req, "rid", None)
-    return isinstance(rid, str) and rid.startswith("memt|") and rid.count("|") == 3
+
+class Mount:
+    @staticmethod
+    def _is_memt_request(req: Any) -> bool:
+        rid = getattr(req, "rid", None)
+        return isinstance(rid, str) and rid.startswith("memt|") and rid.count("|") == 3
+
+    @staticmethod
+    def _prefill_has_memt(batch: Any) -> bool:
+        continuing = getattr(batch, "chunked_req", None)
+        if continuing is not None and _is_memt_request(continuing):
+            return True
+        return any(_is_memt_request(req) for req in (getattr(batch, "reqs", None) or ()))
+
+    @staticmethod
+    def _commit_write_window_required(scheduler: Any, running_batch: Any) -> bool:
+        """Yield one scheduler turn between adjacent slices of one MemT prefill.
+
+        Native arbitration prefers a ready prefill over decode. Without this rule a
+        sliced prefill (a tiled commit, or a query chunked at the server budget)
+        wins every turn until its last slice, and decode starves for the whole
+        prefill. With QUERY_CHUNKS enabled, a completed MemT prefill batch also
+        yields once before the next waiting prefill, so a burst of short queries
+        cannot run back-to-back while decode waits. With no runnable decode the
+        yield would just waste a turn, so the prefill keeps going.
+        """
+        previous = scheduler.last_batch
+        if previous is None or not previous.forward_mode.is_extend():
+            return False
+        continuing = previous.chunked_req
+        depends_on_memt = (
+            getattr(scheduler, "_memt_prefill_pending", False)
+            or getattr(previous, "_memt_prefill", False)
+            or (continuing is not None and _is_memt_request(continuing))
+        )
+        if not depends_on_memt:
+            return False
+        # The native merge may already have filtered the continuing request out of
+        # previous.reqs; chunked_req remains the identity of the paused prefill.
+        return not running_batch.is_empty() and not running_batch.is_prefill_only
+
+    @staticmethod
+    def _install_commit_write_window(scheduler: Any) -> None:
+        original = getattr(type(scheduler), "get_new_batch_prefill", None)
+        if original is None or getattr(original, "_memt_write_window", False):
+            return
+
+        @wraps(original)
+        def get_new_batch_prefill(self, running_batch):
+            terminal = getattr(self, "terminal_delivery", None)
+            planner = getattr(getattr(self, "vdq", None), "planner", None)
+            natural_yield = _commit_write_window_required(self, running_batch)
+            if not natural_yield and terminal is not None and terminal.pending and terminal.defer_prefill(
+                time.monotonic_ns(),
+                queued=bool(self.waiting_queue),
+                has_continuation=self.chunked_req is not None,
+                has_decode=(not running_batch.is_prefill_only and
+                            any(not req.finished() for req in running_batch.reqs)),
+            ):
+                return _CommitYieldPlan(running_batch=running_batch)
+            if natural_yield:
+                # get_next_batch_to_run selects the running decode batch when this
+                # plan carries no prefill. The next turn sees a decode last_batch,
+                # so the following MemT prefill is admitted again.
+                self._memt_prefill_pending = False
+                return _CommitYieldPlan(running_batch=running_batch)
+            if planner is not None and planner.defer_for_prepared(self):
+                return _CommitYieldPlan(running_batch=running_batch)
+            plan = original(self, running_batch)
+            batch = getattr(plan, "batch_to_run", None)
+            if batch is not None:
+                from sglang.srt.memory.runtime.features import enabled
+
+                marked = bool(enabled("QUERY_CHUNKS") and _prefill_has_memt(batch))
+                # The scheduler-level flag survives any native batch copy (for
+                # example under DP attention); the batch attribute keeps the unit
+                # contract explicit.
+                self._memt_prefill_pending = marked
+                if marked:
+                    batch._memt_prefill = True
+            return plan
+
+        get_new_batch_prefill._memt_write_window = True
+        type(scheduler).get_new_batch_prefill = get_new_batch_prefill
+
+_commit_write_window_required = Mount._commit_write_window_required
+_install_commit_write_window = Mount._install_commit_write_window
+_is_memt_request = Mount._is_memt_request
+_prefill_has_memt = Mount._prefill_has_memt
 
 
-def _prefill_has_memt(batch: Any) -> bool:
-    continuing = getattr(batch, "chunked_req", None)
-    if continuing is not None and _is_memt_request(continuing):
-        return True
-    return any(_is_memt_request(req) for req in (getattr(batch, "reqs", None) or ()))
 
 
-def _commit_write_window_required(scheduler: Any, running_batch: Any) -> bool:
-    """Yield one scheduler turn between adjacent slices of one MemT prefill.
-
-    Native arbitration prefers a ready prefill over decode. Without this rule a
-    sliced prefill (a tiled commit, or a query chunked at the server budget)
-    wins every turn until its last slice, and decode starves for the whole
-    prefill. With QUERY_CHUNKS enabled, a completed MemT prefill batch also
-    yields once before the next waiting prefill, so a burst of short queries
-    cannot run back-to-back while decode waits. With no runnable decode the
-    yield would just waste a turn, so the prefill keeps going.
-    """
-    previous = scheduler.last_batch
-    if previous is None or not previous.forward_mode.is_extend():
-        return False
-    continuing = previous.chunked_req
-    depends_on_memt = (
-        getattr(scheduler, "_memt_prefill_pending", False)
-        or getattr(previous, "_memt_prefill", False)
-        or (continuing is not None and _is_memt_request(continuing))
-    )
-    if not depends_on_memt:
-        return False
-    # The native merge may already have filtered the continuing request out of
-    # previous.reqs; chunked_req remains the identity of the paused prefill.
-    return not running_batch.is_empty() and not running_batch.is_prefill_only
 
 
-def _install_commit_write_window(scheduler: Any) -> None:
-    original = getattr(type(scheduler), "get_new_batch_prefill", None)
-    if original is None or getattr(original, "_memt_write_window", False):
-        return
 
-    @wraps(original)
-    def get_new_batch_prefill(self, running_batch):
-        if _commit_write_window_required(self, running_batch):
-            # get_next_batch_to_run selects the running decode batch when this
-            # plan carries no prefill. The next turn sees a decode last_batch,
-            # so the following MemT prefill is admitted again.
-            self._memt_prefill_pending = False
-            return _CommitYieldPlan(running_batch=running_batch)
-        plan = original(self, running_batch)
-        batch = getattr(plan, "batch_to_run", None)
-        if batch is not None:
-            from sglang.srt.memory.runtime.features import enabled
-
-            marked = bool(enabled("QUERY_CHUNKS") and _prefill_has_memt(batch))
-            # The scheduler-level flag survives any native batch copy (for
-            # example under DP attention); the batch attribute keeps the unit
-            # contract explicit.
-            self._memt_prefill_pending = marked
-            if marked:
-                batch._memt_prefill = True
-        return plan
-
-    get_new_batch_prefill._memt_write_window = True
-    type(scheduler).get_new_batch_prefill = get_new_batch_prefill
 
 
 class SessionMemory:
@@ -248,6 +276,9 @@ class SessionMemory:
             self._closing.discard(session_id)
 
     def _forget_session(self, session_id):
+        terminal = getattr(self.scheduler, "terminal_delivery", None)
+        if terminal is not None:
+            terminal.forget_session(session_id)
         if session_id in self.versions:
             self._audit_lifecycle("close", session_id)
         self._fail_deferred_publish(
@@ -588,6 +619,9 @@ class SessionMemory:
 
     def on_abort(self, rid: str) -> None:
         """A waiting or running request was aborted by the scheduler."""
+        terminal = getattr(self.scheduler, "terminal_delivery", None)
+        if terminal is not None:
+            terminal.cancel(rid)
         self.retire(rid)
 
     def on_retract(self, req: Any) -> None:
@@ -681,9 +715,12 @@ class SessionMemory:
         # one forward leaves the transaction intact, so the client can still
         # abort or publish something shorter.
         self._check_merged_payload(total)
+        trace = getattr(sessions, "lifecycle_trace", None)
         payload = sessions.take_payload(session, transaction)
         merged = self._merged_request(session, transaction, len(payload))
         rid = merged.rid
+        if trace is not None:
+            sessions._trace_event("constructed", session, None, transaction=transaction, rid=rid)
         entry = _DeferredPublish(rid, session, recv_req, dict(envelope))
         # The session is publishing from here on: nothing else of it may run
         # until the merged forward and its promotion are done.
@@ -700,6 +737,8 @@ class SessionMemory:
                 }
             )
             self._enqueue_merged_commit(rid, payload)
+            if trace is not None:
+                sessions._trace_event("enqueued", session, None, transaction=transaction, rid=rid)
         except BaseException:
             self._merged_commit.discard(rid)
             self.publishing.discard(session)
@@ -774,7 +813,15 @@ class SessionMemory:
             and rid_parts[1].startswith(zero_prefix)
         ):
             tile = 0
-        sampling = SamplingParams(max_new_tokens=1, n=1, ignore_eos=False)
+        # Only the internal publish forward needs a completion sentinel. Its
+        # sampled ID is discarded. Preserve the native one-token finish path
+        # without forcing greedy query rows into stochastic sampling.
+        from sglang.srt.memory.runtime.features import enabled
+
+        sampling = SamplingParams(
+            max_new_tokens=1, n=1, ignore_eos=False,
+            top_k=1 if enabled("COMMIT_GREEDY") else -1,
+        )
         sampling.normalize(getattr(self.scheduler, "tokenizer", None))
         native = TokenizedGenerateReqInput(
             rid=rid,
@@ -927,15 +974,41 @@ class SessionMemory:
 
             session_bytes = state_bytes_per_session(pool.layer_shapes)
         host_slots = int(getattr(host, "max_slots", 0) or 0) if host is not None else 0
+        resident_slots = int(getattr(pool, "max_published", 0))
+        budget_slots = int(getattr(pool, "published_budget", resident_slots))
+        candidate_slots = int(getattr(pool, "max_commits", 0))
+        from sglang.srt.memory.runtime.config import (
+            gpu_state_autosize_enabled,
+            gpu_state_budget_bytes,
+        )
+
+        budget_bytes = gpu_state_budget_bytes()
+        published_bytes = resident_slots * session_bytes
+        candidate_bytes = candidate_slots * session_bytes
         return {
-            "resident_slots": int(getattr(pool, "max_published", 0)),
-            "candidate_slots": int(getattr(pool, "max_commits", 0)),
+            "resident_slots": resident_slots,
+            "candidate_slots": candidate_slots,
             "host_slots": host_slots,
             "host_bytes": host_slots * session_bytes,
             "session_bytes": session_bytes,
             # Host slots carry the cold set, same-version replicas and the one
             # slot a restore needs beyond its source.
             "restore_scratch_slots": 1 if host_slots else 0,
+            # Capacity-budget calibration: resident state bytes vs the
+            # operator's published-tier byte budget (if one is configured).
+            "published_budget_slots": budget_slots,
+            "published_budget_bytes": budget_slots * session_bytes,
+            "published_state_bytes": published_bytes,
+            "candidate_state_bytes": candidate_bytes,
+            "gpu_state_bytes": published_bytes + candidate_bytes,
+            "state_budget_bytes": budget_bytes,
+            "state_budget_slots": (
+                budget_bytes // session_bytes if budget_bytes and session_bytes else None
+            ),
+            "state_budget_headroom_bytes": (
+                max(0, budget_bytes - published_bytes) if budget_bytes else None
+            ),
+            "state_autosize": gpu_state_autosize_enabled(),
         }
 
     def resource_snapshot(self) -> dict:

@@ -134,7 +134,9 @@ class ResidencyManager:
         """
         resources = {
             "gpu": {
-                "capacity_slots": self.gpu.max_published,
+                "capacity_slots": getattr(
+                    self.gpu, "published_budget", self.gpu.max_published
+                ),
                 "used_slots": {},
             },
             "dram": {

@@ -2,15 +2,19 @@
 import unittest,sys,os,json,asyncio,tempfile
 from types import SimpleNamespace as Obj
 from pathlib import Path
-from study260 import pump,MODES
+from study260 import Study260
+pump = Study260.pump
+MODES = Study260.MODES
 from sglang.srt.memory.runtime import admission
 from sglang.srt.memory.runtime.service import Session,SessionService,SessionError,UnknownSessionError
-from route257 import key
+from route257 import Route257
+key = Route257.key
 if os.environ.get('MEMT_TRACE260'):
     root=Path(os.environ['MEMT_TRACE260'])
 else:
     # Exercise the real implementations on private subclasses during test discovery.
-    from study260 import attach
+    from study260 import Study260
+    attach = Study260.attach
     _temp=tempfile.TemporaryDirectory()
     root=Path(_temp.name)
     class LocalService(SessionService):pass
@@ -45,6 +49,7 @@ class Lease(unittest.IsolatedAsyncioTestCase):
         self.svc=SessionService.__new__(SessionService)
         self.svc.channel=lambda:self
         self.svc.clock=lambda:0
+        self.svc._restore_gates={}
         self.svc.epoch='epoch'
         self.svc.tenancy=Obj(enforced=False)
         self.req=Obj(operation='query',rid='public',session='test')

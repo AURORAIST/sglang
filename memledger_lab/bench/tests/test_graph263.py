@@ -1,5 +1,7 @@
 import unittest,copy
-from trace263 import route,verify_states
+from trace263 import Trace263
+route = Trace263.route
+verify_states = Trace263.verify_states
 class Contract(unittest.TestCase):
     def test_native(self):
         for roles in ['','U','CQQ','QC','QCC','S','CC']:

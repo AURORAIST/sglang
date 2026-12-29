@@ -6,11 +6,94 @@ from dataclasses import dataclass
 from typing import Iterable
 
 
-def _positive(name: str, default: int) -> int:
-    value = int(os.environ.get(name, str(default)))
-    if value < 1:
-        raise ValueError(f"{name} must be positive")
-    return value
+
+class UnifiedPool:
+    @staticmethod
+    def _positive(name: str, default: int) -> int:
+        value = int(os.environ.get(name, str(default)))
+        if value < 1:
+            raise ValueError(f"{name} must be positive")
+        return value
+
+    @staticmethod
+    def unified_pool_enabled() -> bool:
+        """Cheap launch-time gate used by an experiment or a future adapter."""
+        return UnifiedPoolConfig.from_env().enabled
+
+    @staticmethod
+    def pool_factory(config):
+        """Bind once at worker startup. Preserve the native dense slot ABI."""
+        from math import prod
+        import torch
+        from ..runtime.state import StatePool
+
+        if not config.enabled:
+            return StatePool
+
+        class ArenaStatePool(StatePool):
+            # StatePool owns all slot generations, pins, publication and retirement.
+            # A logical session is a concatenation of its per-layer spans. Within
+            # each layer, physical rows must remain dense for packed_query_slots.
+            def _make_storage(self, count, shapes, device):
+                self.paging = config
+                widths = {k: prod(shape) for k, shape in shapes.items()}
+                self.arena = torch.zeros(count * sum(widths.values()),
+                                         dtype=torch.float32, device=device)
+                self._spans = {}
+                storage = {}
+                offset = 0
+                for layer, width in widths.items():
+                    self._spans[layer] = offset, width
+                    storage[layer] = self.arena.narrow(0, offset, count * width).view(
+                        count, *shapes[layer])
+                    offset += count * width
+                return storage
+
+            def _ranges(self, slot, target=None):
+                # Map logical pages to (arena element offset, length). A page
+                # crossing a layer boundary is represented by multiple slices.
+                unit = (config.logical_page_bytes if config.mem_mode == "paged"
+                        else config.extent_bytes) // 4
+                extent = config.extent_bytes // 4
+                logical = 0
+                for base, width in self._spans.values():
+                    pos = base + slot * width
+                    dst = base + (slot if target is None else target) * width
+                    left = width
+                    while left:
+                        n = min(left, unit - logical % unit, extent - pos % extent,
+                                extent - dst % extent)
+                        yield logical // unit, pos, dst, n
+                        dst += n
+                        logical += n
+                        pos += n
+                        left -= n
+
+            def page_table(self, handle):
+                """Immutable mapping snapshot in bytes. Revalidate before reuse."""
+                slot = self.validate(handle)
+                return tuple((page, start * 4, length * 4)
+                             for page, start, _, length in self._ranges(slot))
+
+            def copy_slot(self, source, destination):
+                # Dense writers can touch every page. Materialize the entire
+                # candidate before writing and never alias its published source.
+                # Split by logical page/extent, preserving identical layer offsets.
+                for _, src, dst, n in self._ranges(source, destination):
+                    self.arena.narrow(0, dst, n).copy_(self.arena.narrow(0, src, n))
+
+            def snapshot(self):
+                return dict(super().snapshot(), unified_pool=True,
+                            mem_mode=config.mem_mode,
+                            page_bytes=config.logical_page_bytes,
+                            extent_bytes=config.extent_bytes)
+
+        return ArenaStatePool
+
+_positive = UnifiedPool._positive
+pool_factory = UnifiedPool.pool_factory
+unified_pool_enabled = UnifiedPool.unified_pool_enabled
+
 
 
 @dataclass(frozen=True)
@@ -164,76 +247,5 @@ class UnifiedExtentPool:
         }
 
 
-def unified_pool_enabled() -> bool:
-    """Cheap launch-time gate used by an experiment or a future adapter."""
-    return UnifiedPoolConfig.from_env().enabled
 
 
-def pool_factory(config):
-    """Bind once at worker startup. Preserve the native dense slot ABI."""
-    from math import prod
-    import torch
-    from ..runtime.state import StatePool
-
-    if not config.enabled:
-        return StatePool
-
-    class ArenaStatePool(StatePool):
-        # StatePool owns all slot generations, pins, publication and retirement.
-        # A logical session is a concatenation of its per-layer spans. Within
-        # each layer, physical rows must remain dense for packed_query_slots.
-        def _make_storage(self, count, shapes, device):
-            self.paging = config
-            widths = {k: prod(shape) for k, shape in shapes.items()}
-            self.arena = torch.zeros(count * sum(widths.values()),
-                                     dtype=torch.float32, device=device)
-            self._spans = {}
-            storage = {}
-            offset = 0
-            for layer, width in widths.items():
-                self._spans[layer] = offset, width
-                storage[layer] = self.arena.narrow(0, offset, count * width).view(
-                    count, *shapes[layer])
-                offset += count * width
-            return storage
-
-        def _ranges(self, slot, target=None):
-            # Map logical pages to (arena element offset, length). A page
-            # crossing a layer boundary is represented by multiple slices.
-            unit = (config.logical_page_bytes if config.mem_mode == "paged"
-                    else config.extent_bytes) // 4
-            extent = config.extent_bytes // 4
-            logical = 0
-            for base, width in self._spans.values():
-                pos = base + slot * width
-                dst = base + (slot if target is None else target) * width
-                left = width
-                while left:
-                    n = min(left, unit - logical % unit, extent - pos % extent,
-                            extent - dst % extent)
-                    yield logical // unit, pos, dst, n
-                    dst += n
-                    logical += n
-                    pos += n
-                    left -= n
-
-        def page_table(self, handle):
-            """Immutable mapping snapshot in bytes. Revalidate before reuse."""
-            slot = self.validate(handle)
-            return tuple((page, start * 4, length * 4)
-                         for page, start, _, length in self._ranges(slot))
-
-        def copy_slot(self, source, destination):
-            # Dense writers can touch every page. Materialize the entire
-            # candidate before writing and never alias its published source.
-            # Split by logical page/extent, preserving identical layer offsets.
-            for _, src, dst, n in self._ranges(source, destination):
-                self.arena.narrow(0, dst, n).copy_(self.arena.narrow(0, src, n))
-
-        def snapshot(self):
-            return dict(super().snapshot(), unified_pool=True,
-                        mem_mode=config.mem_mode,
-                        page_bytes=config.logical_page_bytes,
-                        extent_bytes=config.extent_bytes)
-
-    return ArenaStatePool

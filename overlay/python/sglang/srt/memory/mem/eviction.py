@@ -10,50 +10,59 @@ from sglang.srt.memory.protocol import CapacityError
 from sglang.srt.memory.resource import MoveMode, PoolKind
 
 
-def eviction_order() -> str:
-    """``l2`` 让 L2 的换出顺序生效；``legacy`` 退回策略原顺序，便于回滚对比。"""
-    mode = os.getenv("MEMT_EVICTION_ORDER", "l2")
-    if mode not in {"l2", "legacy"}:
-        raise ValueError("MEMT_EVICTION_ORDER must be l2|legacy")
-    return mode
 
+class Eviction:
+    @staticmethod
+    def eviction_order() -> str:
+        """``l2`` 让 L2 的换出顺序生效；``legacy`` 退回策略原顺序，便于回滚对比。"""
+        mode = os.getenv("MEMT_EVICTION_ORDER", "l2")
+        if mode not in {"l2", "legacy"}:
+            raise ValueError("MEMT_EVICTION_ORDER must be l2|legacy")
+        return mode
 
-def order_victims(eligible, *, slot_bytes, estimator=None):
-    """把策略排好的候选交给 L2，得到唯一的换出顺序。
+    @staticmethod
+    def order_victims(eligible, *, slot_bytes, estimator=None):
+        """把策略排好的候选交给 L2，得到唯一的换出顺序。
 
-    策略仍然决定“同类里谁先走”（Candidates.rank），L2 只决定“先降级、再重放、
-    最后销毁”这一层物理顺序；两者都不被另一套逻辑覆盖。
-    """
-    if eviction_order() == "legacy" or slot_bytes <= 0:
-        return list(eligible)
+        策略仍然决定“同类里谁先走”（Candidates.rank），L2 只决定“先降级、再重放、
+        最后销毁”这一层物理顺序；两者都不被另一套逻辑覆盖。
+        """
+        if eviction_order() == "legacy" or slot_bytes <= 0:
+            return list(eligible)
 
-    cost_ns = 0
-    if estimator is not None:
-        cost_ns = estimator.estimate_ns(PoolKind.MEM, MoveMode.SWAP, slot_bytes) or 0
+        cost_ns = 0
+        if estimator is not None:
+            cost_ns = estimator.estimate_ns(PoolKind.MEM, MoveMode.SWAP, slot_bytes) or 0
 
-    candidates = [
-        Candidate(
-            session=session,
-            tenant="",
-            pool=PoolKind.MEM,
-            bytes=slot_bytes,
-            mode=MoveMode.SWAP,
-            cost_ns=cost_ns,
-            rank=index,
+        candidates = [
+            Candidate(
+                session=session,
+                tenant="",
+                pool=PoolKind.MEM,
+                bytes=slot_bytes,
+                mode=MoveMode.SWAP,
+                cost_ns=cost_ns,
+                rank=index,
+            )
+            for index, (session, _, _) in enumerate(eligible)
+        ]
+        plan = plan_pressure(
+            pressure=PoolKind.MEM,
+            need_bytes=slot_bytes * len(candidates),
+            candidates=candidates,
         )
-        for index, (session, _, _) in enumerate(eligible)
-    ]
-    plan = plan_pressure(
-        pressure=PoolKind.MEM,
-        need_bytes=slot_bytes * len(candidates),
-        candidates=candidates,
-    )
-    by_session = {item[0]: item for item in eligible}
-    ordered = [by_session[action.session] for action in plan.actions]
-    # 计划里没覆盖到的候选（理论上不会发生）保持原相对顺序，绝不丢人。
-    seen = {item[0] for item in ordered}
-    ordered.extend(item for item in eligible if item[0] not in seen)
-    return ordered
+        by_session = {item[0]: item for item in eligible}
+        ordered = [by_session[action.session] for action in plan.actions]
+        # 计划里没覆盖到的候选（理论上不会发生）保持原相对顺序，绝不丢人。
+        seen = {item[0] for item in ordered}
+        ordered.extend(item for item in eligible if item[0] not in seen)
+        return ordered
+
+eviction_order = Eviction.eviction_order
+order_victims = Eviction.order_victims
+
+
+
 
 
 @dataclass
@@ -261,6 +270,9 @@ class EvictionCoordinator:
             record = getattr(self.policy, "displaced", None)
             if record is not None:
                 record(attempt.victim, attempt.version, requester)
+            adaptive = getattr(self.policy, "evicted", None)
+            if adaptive is not None:
+                adaptive(attempt.victim, attempt.version, copied=bool(price))
             observe_eviction("evicted")
         if attempt.error is not None:
             error_type, message = attempt.error

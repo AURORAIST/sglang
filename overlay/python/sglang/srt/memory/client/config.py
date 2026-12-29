@@ -80,19 +80,28 @@ class SessionConfig(_Serializable):
             raise ValueError("tools must be a list of function schemas")
 
 
-def client_config(value):
-    if value is None or isinstance(value, ClientConfig):
-        return value
-    if isinstance(value, dict):
-        return ClientConfig.from_dict(value)
-    raise ValueError("config must be a ClientConfig or a mapping")
+
+class Config:
+    @staticmethod
+    def client_config(value):
+        if value is None or isinstance(value, ClientConfig):
+            return value
+        if isinstance(value, dict):
+            return ClientConfig.from_dict(value)
+        raise ValueError("config must be a ClientConfig or a mapping")
+
+    @staticmethod
+    def session_config(value):
+        if value is None:
+            return SessionConfig()
+        if isinstance(value, SessionConfig):
+            return value
+        if isinstance(value, dict):
+            return SessionConfig.from_dict(value)
+        raise ValueError("config must be a SessionConfig or a mapping")
+
+client_config = Config.client_config
+session_config = Config.session_config
 
 
-def session_config(value):
-    if value is None:
-        return SessionConfig()
-    if isinstance(value, SessionConfig):
-        return value
-    if isinstance(value, dict):
-        return SessionConfig.from_dict(value)
-    raise ValueError("config must be a SessionConfig or a mapping")
+

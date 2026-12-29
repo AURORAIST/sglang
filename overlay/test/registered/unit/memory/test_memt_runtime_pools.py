@@ -2,7 +2,8 @@
 
 import pytest
 
-from sglang.srt.memory.runtime.config import RuntimeConfig, gpu_published_slots
+from sglang.srt.memory.runtime.config import RuntimeConfig, Config
+gpu_published_slots = Config.gpu_published_slots
 
 REQUIRED = {
     "max_sessions_per_rank": 6,
@@ -15,13 +16,13 @@ def hf(runtime):
     return {"memt_runtime": runtime}
 
 
-def test_a_deployment_that_declares_only_the_required_fields_gets_the_196_shape():
+def test_a_deployment_that_declares_only_the_required_fields_gets_the_24_slot_baseline():
     config = RuntimeConfig.from_hf_config(hf(dict(REQUIRED)))
 
     assert config.pools() == {
-        "resident_slots": 21,
+        "resident_slots": 24,
         "candidate_slots": 2,
-        "host_slots": 21,
+        "host_slots": 32,
         "kv_units": 3477,
     }
 
@@ -54,7 +55,7 @@ def test_vdq214_oversubscription(monkeypatch):
     monkeypatch.setenv("MEMT_MAX_HOST_STATE_BYTES", "1000000000")
     monkeypatch.delenv("MEMT_MAX_GPU_PUBLISHED_SLOTS", raising=False)
     cfg = RuntimeConfig.from_hf_config(hf({**REQUIRED, "max_sessions_per_rank":32}))
-    assert gpu_published_slots(cfg.max_sessions_per_rank,cfg.resident_slots) == 21
+    assert gpu_published_slots(cfg.max_sessions_per_rank,cfg.resident_slots) == 24
 
 
 def test_resident_slots_is_the_hard_cap_on_session_slots(monkeypatch):

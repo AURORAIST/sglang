@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from sglang.srt.memory.mount import SessionMemory, _install_commit_write_window
+from sglang.srt.memory.mount import SessionMemory, Mount
+_install_commit_write_window = Mount._install_commit_write_window
 
 
 class FakePool:

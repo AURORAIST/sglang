@@ -2324,7 +2324,8 @@ def _execute_server_warmup(server_args: ServerArgs):
                     ssl_verify,
                     warmup_timeout if warmup_timeout > 0 else 600,
                 )
-                from sglang.srt.memory.runtime.features import freeze_gc_after_warmup
+                from sglang.srt.memory.runtime.features import Features
+                freeze_gc_after_warmup = Features.freeze_gc_after_warmup
 
                 if freeze_gc_after_warmup():
                     res = requests.post(
@@ -2533,15 +2534,15 @@ def _setup_and_run_http_server(
     # Session-scoped matrix memory: the correlated control channel and the
     # /memt routes must exist before the app starts serving.
     if tokenizer_manager is not None:
-        from sglang.srt.memory.config import memory_server_enabled
+        from sglang.srt.memory.config import Config
+        memory_server_enabled = Config.memory_server_enabled
 
         if memory_server_enabled(tokenizer_manager.model_config):
             from types import SimpleNamespace
 
-            from sglang.srt.memory.control import (
-                install_http_routes,
-                install_tokenizer_control,
-            )
+            from sglang.srt.memory.control import Control
+            install_http_routes = Control.install_http_routes
+            install_tokenizer_control = Control.install_tokenizer_control
 
             install_tokenizer_control(tokenizer_manager)
             install_http_routes(
@@ -2798,8 +2799,10 @@ def launch_server(
     """
     # Memory models must be launched under their own policy before any worker
     # exists, otherwise every worker would have to rediscover it.
-    from sglang.srt.memory.config import apply_server_defaults
-    from sglang.srt.memory.startup import enforce_memory_startup
+    from sglang.srt.memory.config import Config
+    apply_server_defaults = Config.apply_server_defaults
+    from sglang.srt.memory.startup import Startup
+    enforce_memory_startup = Startup.enforce_memory_startup
 
     enforce_memory_startup(server_args)
     apply_server_defaults(server_args)

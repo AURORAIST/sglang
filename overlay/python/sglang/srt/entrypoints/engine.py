@@ -222,7 +222,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 kwargs["log_level"] = "error"
             server_args = self.server_args_class(**kwargs)
         self.server_args = server_args
-        from sglang.srt.memory.config import declares_memory
+        from sglang.srt.memory.config import Config
+        declares_memory = Config.declares_memory
 
         if declares_memory(getattr(server_args, "model_config", None)):
             raise ValueError(

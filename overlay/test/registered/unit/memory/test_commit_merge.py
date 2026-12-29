@@ -17,7 +17,8 @@ from sglang.srt.memory import control as memt_control
 from sglang.srt.memory.mount import SessionMemory
 from sglang.srt.memory.protocol import MemoryRequest, ReceiptStatus
 from sglang.srt.memory.runtime.executor import MemoryRuntime
-from sglang.srt.memory.runtime.features import commit_merge
+from sglang.srt.memory.runtime.features import Features
+commit_merge = Features.commit_merge
 from sglang.srt.memory.runtime.state import StatePool
 
 PAYLOAD = tuple(range(96))

@@ -2,21 +2,38 @@ from pathlib import Path
 import csv, os,json
 from collections import defaultdict,Counter
 root=Path(os.environ["V"])
-def rows(p):
-    with p.open() as f:return list(csv.DictReader(f))
-def save(name,items):
-    with (root/name).open('w') as f:
-        w=csv.DictWriter(f,fieldnames=items[0]);w.writeheader();w.writerows(items)
-allrows=rows(root/'all.csv')
-assert len(allrows)==30000
-focus={(r['scene'],r['id']):r for r in rows(root.parent/'vdq249/lost.csv')}
 traces=defaultdict(list)
-for r in rows(root/'timeline.csv'):traces[r['arm'],r['scene'],r['id']].append(r)
 summary=[];detail=[]
+summary=[];detail=[]
+class Report250:
+    Counter = Counter
+    Path = Path
+    csv = csv
+    defaultdict = defaultdict
+    detail = detail
+    json = json
+    os = os
+    root = root
+    summary = summary
+    traces = traces
+
+    @staticmethod
+    def rows(p):
+        with p.open() as f:return list(Report250.csv.DictReader(f))
+
+    @staticmethod
+    def save(name,items):
+        with (Report250.root/name).open('w') as f:
+            w=Report250.csv.DictWriter(f,fieldnames=items[0]);w.writeheader();w.writerows(items)
+
+allrows=Report250.rows(root/'all.csv')
+assert len(allrows)==30000
+focus={(r['scene'],r['id']):r for r in Report250.rows(root.parent/'vdq249/lost.csv')}
+for r in Report250.rows(root/'timeline.csv'):traces[r['arm'],r['scene'],r['id']].append(r)
 for arm in ['control','joint']:
  for sc in ['day','return','skew']:
     p=root/arm/sc
-    events={r['id']:r for r in rows(p.with_suffix('.events'))}
+    events={r['id']:r for r in Report250.rows(p.with_suffix('.events'))}
     meta=json.loads(p.with_suffix('.json').read_text())
     data=[r for r in allrows if r['arm']==arm and r['scene']==sc]
     assert len(data)==len(events)==len(set(x['id'] for x in data))==5000
@@ -44,7 +61,7 @@ for arm in ['control','joint']:
             first_location=first['location'] if first else 'immediate',actual_transfer_ms=actual,**{k:r[k] for k in r if k not in ('id','arm','scene')}))
     assert sums['restore']==meta['reads'] and sums['write']==meta['writes']
     summary.append(dict(arm=arm,scene=sc,**{k:round(v,4) for k,v in sums.items()}))
-save('summary.csv',summary);save('detail.csv',detail)
+Report250.save('summary.csv',summary);Report250.save('detail.csv',detail)
 for arm in ['control','joint']:
  d=[r for r in detail if r['arm']==arm]
  assert len(d)==17
@@ -53,3 +70,5 @@ for arm in ['control','joint']:
     print(k,round(sum(float(r[k]) for r in d),3),sum(float(r[k])>0 for r in d))
  print('all',[(k,round(sum(r[k] for r in summary if r['arm']==arm),3)) for k in ['restore','write','reuse_replica','blocked_mem_denied_ms','blocked_ms','reason_mamba_ms']])
 
+Report250.allrows = allrows
+Report250.focus = focus

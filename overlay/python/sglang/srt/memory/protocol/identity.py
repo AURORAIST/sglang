@@ -12,10 +12,16 @@ from __future__ import annotations
 import hashlib
 
 
-def prefix_fingerprint(token_ids) -> dict:
-    """``sha256`` over the decimal ids, truncated to 16 hex characters."""
-    ids = tuple(token_ids or ())
-    if not ids:
-        return {"prefix_tokens": 0, "prefix_hash": None}
-    digest = hashlib.sha256(",".join(str(i) for i in ids).encode()).hexdigest()
-    return {"prefix_tokens": len(ids), "prefix_hash": digest[:16]}
+
+class Identity:
+    @staticmethod
+    def prefix_fingerprint(token_ids) -> dict:
+        """``sha256`` over the decimal ids, truncated to 16 hex characters."""
+        ids = tuple(token_ids or ())
+        if not ids:
+            return {"prefix_tokens": 0, "prefix_hash": None}
+        digest = hashlib.sha256(",".join(str(i) for i in ids).encode()).hexdigest()
+        return {"prefix_tokens": len(ids), "prefix_hash": digest[:16]}
+
+prefix_fingerprint = Identity.prefix_fingerprint
+

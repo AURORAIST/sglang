@@ -1,5 +1,7 @@
 import unittest
-from shape266 import allowed,expanded
+from shape266 import Shape266
+allowed = Shape266.allowed
+expanded = Shape266.expanded
 class ExactTest(unittest.TestCase):
     def test_plan(self):
         self.assertTrue(all(expanded(v) for v in ('probe_graph','guard2_target','guard3_target')))

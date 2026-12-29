@@ -1,5 +1,7 @@
 from types import SimpleNamespace as N
-from publish234 import protect,Publish
+from publish234 import Publish234
+protect = Publish234.protect
+Publish = Publish234.Publish
 import pytest
 import csv,io
 

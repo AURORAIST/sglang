@@ -182,3 +182,11 @@ def test_failed_begin_copy(monkeypatch):
     with pytest.raises(RuntimeError):
         w.begin("A","tx")
     assert not w.transactions and sample(m,1)==s
+
+
+def test_guarded_publish_checks_version_before_mutating_transaction():
+    worker, _ = setup()
+    worker.begin("A", "tx", base_version=3)
+    with pytest.raises(SessionError, match="stale"):
+        worker.publish("A", "tx", current_version=4)
+    assert worker.transaction("A", "tx").base_version == 3

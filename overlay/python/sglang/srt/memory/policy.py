@@ -42,23 +42,32 @@ class IdentityPolicy:
 _POLICIES: dict[str, MemoryMethodPolicy] = {DEFAULT_POLICY: IdentityPolicy()}
 
 
-def register_memory_policy(name: str, policy: MemoryMethodPolicy) -> None:
-    """Register an alternative read/update/fusion provider."""
-    if not isinstance(name, str) or not name:
-        raise ValueError("Memory policy name must be a non-empty string")
-    if not callable(getattr(policy, "resolve", None)):
-        raise ValueError("Memory policy must define resolve(layer, compute)")
-    if not isinstance(getattr(policy, "name", None), str):
-        raise ValueError("Memory policy must expose a string name")
-    _POLICIES[name] = policy
+
+class Policy:
+    @staticmethod
+    def register_memory_policy(name: str, policy: MemoryMethodPolicy) -> None:
+        """Register an alternative read/update/fusion provider."""
+        if not isinstance(name, str) or not name:
+            raise ValueError("Memory policy name must be a non-empty string")
+        if not callable(getattr(policy, "resolve", None)):
+            raise ValueError("Memory policy must define resolve(layer, compute)")
+        if not isinstance(getattr(policy, "name", None), str):
+            raise ValueError("Memory policy must expose a string name")
+        _POLICIES[name] = policy
+
+    @staticmethod
+    def resolve_policy(name: str | None = None) -> MemoryMethodPolicy:
+        """Return the policy selected by ``name`` or by ``SGLANG_MEMORY_POLICY``."""
+        key = name or os.environ.get(POLICY_ENV, DEFAULT_POLICY)
+        policy = _POLICIES.get(key)
+        if policy is None:
+            raise ValueError(
+                f"Unknown memory policy {key!r}; registered: {sorted(_POLICIES)}"
+            )
+        return policy
+
+register_memory_policy = Policy.register_memory_policy
+resolve_policy = Policy.resolve_policy
 
 
-def resolve_policy(name: str | None = None) -> MemoryMethodPolicy:
-    """Return the policy selected by ``name`` or by ``SGLANG_MEMORY_POLICY``."""
-    key = name or os.environ.get(POLICY_ENV, DEFAULT_POLICY)
-    policy = _POLICIES.get(key)
-    if policy is None:
-        raise ValueError(
-            f"Unknown memory policy {key!r}; registered: {sorted(_POLICIES)}"
-        )
-    return policy
+

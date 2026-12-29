@@ -1,5 +1,9 @@
 import unittest
-from cohort254 import *
+from cohort254 import Cohort254
+Head = Cohort254.Head
+Stream = Cohort254.Stream
+Selection = Cohort254.Selection
+select = Cohort254.select
 class Cohort(unittest.TestCase):
  def test_first_beats_commit(self):
   q=Head('a',0,520,95); c=Head('b',0,900,110,'commit')

@@ -1,5 +1,16 @@
 import unittest
-from fair_slo254 import *
+from fair_slo254 import FairSlo254
+FairSLO = FairSlo254.FairSLO
+ceil = FairSlo254.ceil
+dataclass = FairSlo254.dataclass
+derive = FairSlo254.derive
+dual = FairSlo254.dual
+fairness = FairSlo254.fairness
+isfinite = FairSlo254.isfinite
+mean = FairSlo254.mean
+pstdev = FairSlo254.pstdev
+round_up = FairSlo254.round_up
+tenant_rates = FairSlo254.tenant_rates
 class Fair(unittest.TestCase):
  def test_calibration(self):
   a=[200+i for i in range(10)];b=[150+i for i in range(10)]

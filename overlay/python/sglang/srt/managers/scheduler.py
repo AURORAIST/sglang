@@ -553,7 +553,8 @@ class Scheduler(
         self.init_request_receiver()
 
         logger.warning("DEBUG: Scheduler __init__ finished, calling patch_memt_sglang_hooks")
-        from sglang.srt.memory.control import patch_memt_sglang_hooks
+        from sglang.srt.memory.control import Control
+        patch_memt_sglang_hooks = Control.patch_memt_sglang_hooks
 
         patch_memt_sglang_hooks(self)
 
@@ -990,6 +991,9 @@ class Scheduler(
         # Matrix memory is mounted on the session lifecycle when the model
         # package declared it; every other model keeps the native path.
         self.memory = self.create_session_memory()
+        # Inputs consumed by the control pump during a forward wait; replayed at
+        # the next event-loop receive so no message is dropped or reordered.
+        self._memt_deferred_inputs: List = []
         if self.memory is not None:
             self.session_controller.on_session_closed = self.memory.on_native_closed
             # A client-created memory session opens its KV from the control
@@ -998,9 +1002,22 @@ class Scheduler(
         # VDQ decision layer: tenant-fair admission, bounded decode width and
         # online action-cost calibration. Off unless MEMT_VDQ=1, so the native
         # scheduling path is unchanged for every other deployment.
-        from sglang.srt.memory.system import build_fair_guard, build_system
+        from sglang.srt.memory.system import System
+        build_fair_guard = System.build_fair_guard
+        build_system = System.build_system
 
         self.vdq = build_system(self)
+        self.terminal_delivery = None
+        if self.vdq is not None and self.memory is not None:
+            self.terminal_delivery = self.vdq.planner.bind_runtime(self)
+            trace_path = os.environ.get("MEMT_DECISION_TRACE_PATH")
+            if trace_path:
+                trace = self.vdq.planner.configure_decision_trace(
+                    run_id=os.environ.get("MEMT_DECISION_TRACE_RUN", "gpu"),
+                    capacity=int(os.environ.get(
+                        "MEMT_DECISION_TRACE_CAPACITY", "65536")),
+                    sink=trace_path)
+                trace.resource_source = self
         if self.vdq is not None and self.vdq.pages is not None:
             if self.enable_overlap or getattr(self, "enable_overlap_mlx", False):
                 raise ValueError("physical VDQ requires --disable-overlap-schedule")
@@ -1379,6 +1396,18 @@ class Scheduler(
         self.truncation_align_size = (
             get_int_env_var(env_var, default_size) if env_var else None
         )
+        if (self.vdq is not None and self.memory is not None
+                and self.vdq.planner.execution_window is not None and env_var):
+            from sglang.srt.memory.runtime.features import Features
+            prefill_tile = Features.prefill_tile
+            tail_alignment = Features.tail_alignment
+
+            self.truncation_align_size = tail_alignment(
+                self.truncation_align_size, backend=self.server_args.attention_backend,
+                explicit=env_var in os.environ, tile=prefill_tile(), page=self.page_size,
+                window=self.vdq.planner.execution_window is not None,
+                chunk=self.chunked_prefill_size,
+            )
 
     def init_request_dispatcher(self):
         self._generate_request_handler = self.handle_generate_request
@@ -1568,6 +1597,92 @@ class Scheduler(
         else:
             self.schedule_stream.wait_stream(self.forward_stream)
 
+    def _memt_forward_pump_enabled(self, batch) -> bool:
+        if getattr(self, "memory", None) is None:
+            return False
+        if self.enable_overlap or not self.is_generation:
+            return False
+        if self.device == "cpu" or not self.spec_algorithm.is_none():
+            return False
+        ps = self.ps
+        if (
+            getattr(ps, "tp_size", 1) != 1
+            or getattr(ps, "pp_size", 1) != 1
+            or getattr(ps, "attn_cp_size", 1) != 1
+        ):
+            return False
+        if getattr(self.server_args, "enable_dp_attention", False):
+            return False
+        if getattr(self, "enable_pdmux", False):
+            return False
+        if getattr(self, "scripted_scheduler_hook", None) is not None:
+            return False
+        receiver = getattr(self, "request_receiver", None)
+        if (
+            receiver is None
+            or getattr(receiver, "recv_from_tokenizer", None) is None
+            or getattr(receiver, "recv_skipper", None) is not None
+            or getattr(receiver, "input_blocker", None) is not None
+        ):
+            return False
+        # CPU-only controls are safe during both prefill and decode forwards.
+        # Decode steps can also monopolize the GPU for tens of milliseconds.
+        return True
+
+    def _memt_pump_controls(self) -> None:
+        """Serve CPU-only controls while the GPU executes the current forward."""
+        receiver = getattr(self, "request_receiver", None)
+        if receiver is None:
+            return
+        try:
+            recv_reqs = receiver.recv_requests()
+        except Exception:
+            logger.exception("MemT control pump receive failed")
+            return
+        if not recv_reqs:
+            return
+        from sglang.srt.memory.control import Control
+
+        safe = []
+        deferred = []
+        counts: Dict[str, int] = {}
+        blocked = False
+        for req in recv_reqs:
+            action = None if blocked else Control.decoupled_action(self, req)
+            if action is not None:
+                safe.append(req)
+                counts[action] = counts.get(action, 0) + 1
+            else:
+                # Preserve receive order: after a barrier control, later
+                # messages wait for the next loop boundary as well.
+                blocked = True
+                deferred.append(req)
+        if deferred:
+            self._memt_deferred_inputs.extend(deferred)
+        if not safe:
+            return
+        planner = getattr(getattr(self, "vdq", None), "planner", None)
+        counters = getattr(planner, "counters", None)
+        if counters is not None:
+            for action, count in counts.items():
+                key = f"control_during_forward_{action}"
+                counters[key] = counters.get(key, 0) + count
+        try:
+            self.process_input_requests(safe)
+        except Exception:
+            logger.exception("MemT control pump dispatch failed")
+
+    def _memt_pump_during_forward(self, batch) -> None:
+        if not self._memt_forward_pump_enabled(batch):
+            return
+        import torch
+
+        done = torch.cuda.Event()
+        done.record(torch.cuda.current_stream())
+        while not done.query():
+            self._memt_pump_controls()
+            time.sleep(0.0002)
+
     @DynamicGradMode()
     def event_loop_normal(self):
         """A normal scheduler loop."""
@@ -1577,7 +1692,12 @@ class Scheduler(
 
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
+            if self._memt_deferred_inputs:
+                recv_reqs = self._memt_deferred_inputs + list(recv_reqs or [])
+                self._memt_deferred_inputs = []
             self.process_input_requests(recv_reqs)
+            if self.vdq is not None and self.vdq.planner.receive_pending:
+                self.vdq.planner.receive_prepared(self)
             if self._engine_paused:
                 continue
 
@@ -1592,6 +1712,7 @@ class Scheduler(
             # Launch the current batch
             if batch:
                 result = self.run_batch(batch)
+                self._memt_pump_during_forward(batch)
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states.
@@ -1620,6 +1741,9 @@ class Scheduler(
 
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
+            if self._memt_deferred_inputs:
+                recv_reqs = self._memt_deferred_inputs + list(recv_reqs or [])
+                self._memt_deferred_inputs = []
             self.process_input_requests(recv_reqs)
             if self._engine_paused:
                 continue
@@ -2758,7 +2882,8 @@ class Scheduler(
 
     @scheduler_nvtx_method("scheduler.get_next_batch_to_run")
     def _vdq_pages(self, reqs):
-        from sglang.srt.memory.planning import collect_pages
+        from sglang.srt.memory.planning import Planning
+        collect_pages = Planning.collect_pages
         owners, size = collect_pages(self, (*reqs, self.chunked_req, *self.waiting_queue), self.vdq)
         stamp = self.shared_step_duration(time.monotonic())
         self.vdq.pages.update(owners, size, stamp, self.vdq)
@@ -2769,7 +2894,9 @@ class Scheduler(
         """One leader snapshot for both resource charging and all TP choices."""
         if self.vdq is None and self.fair_guard is None:
             return
-        from sglang.srt.memory.system import resource_sample, price_queue
+        from sglang.srt.memory.system import System
+        resource_sample = System.resource_sample
+        price_queue = System.price_queue
         multi = self.ps.attn_tp_size > 1
         payload = None
         if not multi or self.ps.attn_tp_rank == 0:
@@ -2985,6 +3112,9 @@ class Scheduler(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
 
+        # Scope capacity evidence to this pass. A planner can voluntarily yield
+        # to Decode even when the native allocator has ample room.
+        self._memt_prefill_denial = None
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
@@ -3001,14 +3131,26 @@ class Scheduler(
             and self.waiting_queue
             and self.chunked_req is None
         ):
-            from sglang.srt.memory.runtime.config import (
-                kv_pressure_reclaim_enabled,
-            )
+            from sglang.srt.memory.runtime.config import Config
+            kv_pressure_reclaim_enabled = Config.kv_pressure_reclaim_enabled
 
-            if kv_pressure_reclaim_enabled():
-                from sglang.srt.memory.kv.session import (
-                    reclaim_idle_for_pressure,
-                )
+            planner = getattr(self.vdq, "planner", None)
+            denial = self._memt_prefill_denial
+            if (denial is None and self.req_to_token_pool.available_size() <= 0
+                    and len(running_batch.reqs) < get_server_args().pp_max_micro_batch_size):
+                denial = "request_rows"
+            # A voluntary Decode yield never demonstrates a capacity shortage.
+            # Reclaim policy is independent of commit/query step sizing.
+            allow_reclaim = planner is None or planner.allow_kv_reclaim(denial)
+            if not allow_reclaim:
+                self.vdq.planner.counters["skipped_unproven_reclaim"] += 1
+            probe = getattr(self, "_memt_pressure_probe", None)
+            if probe is not None:
+                probe(denial, allow_reclaim, len(running_batch.reqs),
+                      self.req_to_token_pool.available_size())
+            if allow_reclaim and kv_pressure_reclaim_enabled():
+                from sglang.srt.memory.kv.session import Session
+                reclaim_idle_for_pressure = Session.reclaim_idle_for_pressure
 
                 # A running request is decoding on its KV and the first waiting
                 # request is the one this reclaim is meant to admit, so neither
@@ -3143,9 +3285,128 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
         )
 
+        planner = getattr(self.vdq, "planner", None)
+        window = getattr(planner, "execution_window", None)
+        counters = getattr(planner, "counters", None)
+        decision = None
+        deferred_chunk = None
+        skip_query_candidates = False
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            chunk = self.chunked_req
+            bound = getattr(chunk, "chunk_tokens_limit", None)
+            hint = None
+            remaining = 0
+            if (window is not None and planner is not None
+                    and self.vdq.is_commit(chunk)
+                    and chunk.rid in self.memory._merged_commit):
+                remaining = (
+                    len(chunk.full_untruncated_fill_ids) - len(chunk.prefix_indices)
+                )
+                from sglang.srt.memory.runtime.features import Features
+                if remaining > 0 and Features.chunk_actions():
+                    now = self.vdq.now()
+                    pending = []
+                    for req in self.waiting_queue:
+                        rid = getattr(req, "rid", None)
+                        if (not isinstance(rid, str) or not rid.startswith("memt|")
+                                or "|query|" not in rid or self.vdq.is_commit(req)):
+                            continue
+                        starts = []
+                        item = planner.window_times.get(rid)
+                        if item:
+                            starts.extend(item[:2])
+                        arrival = getattr(self.vdq, "arrival", {}).get(rid)
+                        if arrival is not None:
+                            starts.append(arrival)
+                        starts = [value for value in starts if value is not None]
+                        start = min(starts) if starts else now
+                        pending.append({
+                            "rid": rid,
+                            "tokens": self.vdq.action_tokens(req),
+                            "wait_ms": max(0.0, now - start) * 1000.0,
+                        })
+                    if pending:
+                        cancel_item = planner.window_times.get(chunk.rid)
+                        commit_starts = []
+                        if cancel_item:
+                            commit_starts.extend(cancel_item[:2])
+                        commit_arrival = getattr(self.vdq, "arrival", {}).get(chunk.rid)
+                        if commit_arrival is not None:
+                            commit_starts.append(commit_arrival)
+                        commit_starts = [
+                            value for value in commit_starts if value is not None
+                        ]
+                        commit_start = min(commit_starts) if commit_starts else now
+                        ttft = getattr(getattr(self.vdq, "params", None), "ttft_ms", None)
+                        decision = window.chunk_action(
+                            remaining,
+                            pending,
+                            bound=bound if type(bound) is int and bound > 0 else window.commit,
+                            step_capacity=self.max_prefill_tokens,
+                            deadline_ms=ttft if type(ttft) in (int, float) else None,
+                            commit_wait_ms=max(0.0, now - commit_start) * 1000.0,
+                        )
+                        if counters is not None:
+                            key = f"chunk_action_{decision.action}"
+                            counters[key] += 1
+                            counters["chunk_action_urgent"] += int(decision.urgent)
+                            probe = getattr(self, "_memt_chunk_probe", None)
+                            if probe is not None:
+                                probe(decision, chunk, pending)
+                        if decision.action == "query_first":
+                            deferred_chunk = chunk
+                        elif decision.action == "commit_chunk":
+                            self.chunked_req = adder.add_chunked_req(chunk)
+                            skip_query_candidates = True
+                        else:
+                            self.chunked_req = adder.add_chunked_req(chunk)
+            if (decision is None and window is not None and window.prepare_guard
+                    and bound == window.commit and bound > 128
+                    and remaining > 128):
+                stamp = time.monotonic_ns()
+                hint = window.preparing(
+                    planner.prepared, self.memory.runtime.worker_sessions.requests,
+                    self.waiting_queue, stamp / 1e9)
+            limit = None
+            if hint is not None:
+                from sglang.srt.memory.runtime.features import Features
+                if not Features.continuation_shrink():
+                    if counters is not None:
+                        counters["continuation_shrink_disabled"] += 1
+                else:
+                    # A queued query co-batches with this continuation and makes
+                    # the batch mixed read/write, which cannot use the prefill
+                    # CUDA graph. Record both the trigger and the guard outcome
+                    # so an on-card A/B can attribute the decision.
+                    mixed = any(not self.vdq.is_commit(req) for req in self.waiting_queue)
+                    if counters is not None:
+                        counters["continuation_prepared"] += 1
+                        if mixed:
+                            counters["continuation_mixed_skip"] += 1
+                    limit = window.continuation_limit(
+                        remaining, bound=bound, mixed=mixed)
+                    if counters is not None:
+                        if limit is None:
+                            counters["continuation_keep"] += 1
+                        else:
+                            counters["continuation_shrink"] += 1
+                            counters["continuation_saved_tokens"] += bound - limit
+            if decision is None and deferred_chunk is None:
+                if limit is None:
+                    self.chunked_req = adder.add_chunked_req(chunk)
+                else:
+                    # Give the control/data-plane handoff one native step without
+                    # adding a commit continuation pass. Never skip or replace an
+                    # in-progress continuation.
+                    chunk.chunk_tokens_limit = limit
+                    try:
+                        self.chunked_req = adder.add_chunked_req(chunk)
+                    finally:
+                        chunk.chunk_tokens_limit = bound
+                    probe = getattr(self, "_memt_prepare_probe", None)
+                    if probe is not None:
+                        probe(stamp, hint, chunk, bound)
 
         if self.enable_lora:
             running_loras = {
@@ -3163,13 +3424,22 @@ class Scheduler(
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+        decision_trace = self.vdq.planner.decision_trace if self.vdq is not None else None
         candidates = self.waiting_queue
         if self.vdq is not None:
             candidates = self.vdq.planner.candidates(
                 self.waiting_queue, running_batch.reqs, adder,
+                decoding=bool(running_batch.reqs) and not running_batch.is_prefill_only,
                 allow_decode=self.chunked_req is None and not running_batch.is_prefill_only,
             )
         for req in candidates:
+            if skip_query_candidates and not self.vdq.is_commit(req):
+                continue
+            if decision is not None and decision.action == "query_first":
+                rid = getattr(req, "rid", None)
+                if (not isinstance(rid, str) or not rid.startswith("memt|")
+                        or "|query|" not in rid):
+                    continue
             if self.enable_lora and not self._can_schedule_lora_req(req, running_loras):
                 continue
             if self.vdq is None and self.fair_guard is not None and not self.fair_guard.admit(
@@ -3206,15 +3476,41 @@ class Scheduler(
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
 
+            if decision_trace is not None:
+                decision_trace.before_match(req)
             req.init_next_round_input(self.tree_cache)
-            if self.vdq is not None and self.vdq.planner.audit_capacity:
-                from sglang.srt.memory.resource.admission import observe
-                observe(self, adder, req)
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
+            # Only the first admission proposes a new quantum. Continuations keep
+            # the native limit and state. A failed proposal never survives a scan.
+            window = getattr(getattr(self.vdq, "planner", None), "execution_window", None)
+            previous_limit = getattr(req, "chunk_tokens_limit", None)
+            if (window is not None
+                    and self.ps.attn_tp_size == 1 and not self.enable_overlap
+                    and self.chunked_prefill_size is None and not self.enable_hicache_storage
+                    and not self.enable_lora and isinstance(req.rid, str)
+                    and req.rid.startswith("memt|") and not req.output_ids):
+                write = self.vdq.is_commit(req)
+                merged = write and req.rid in self.memory._merged_commit
+                req.chunk_tokens_limit = window.request_limit(
+                    req, write=write, merged=merged,
+                    remaining=len(req.full_untruncated_fill_ids) - len(req.prefix_indices),
+                    page=self.page_size, step_capacity=self.max_prefill_tokens,
+                    decoding=bool(running_batch.reqs) and not running_batch.is_prefill_only)
+            if self.vdq is not None and (self.vdq.planner.audit_capacity or decision_trace is not None):
+                from sglang.srt.memory.resource.admission import Admission
+                observe = Admission.observe
+                observe(self, adder, req, trace=decision_trace,
+                        count=self.vdq.planner.audit_capacity)
+            if decision_trace is None:
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
+            else:
+                res = decision_trace.submit(
+                    adder, req, has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -3237,6 +3533,10 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
+                    if res == AddReqResult.NO_TOKEN:
+                        self._memt_prefill_denial = "no_token"
+                    if window is not None:
+                        req.chunk_tokens_limit = previous_limit
                     # init_next_round_input() may stage deferred Mamba COW/clear
                     # metadata before add_one_req() rejects the request.
                     req.mamba_cow_src_index = None
@@ -3248,10 +3548,30 @@ class Scheduler(
                             req.mamba_pool_idx.unsqueeze(-1)
                         )
                         req.mamba_pool_idx = None
+                    if (res == AddReqResult.OTHER and self.vdq is not None
+                            and self.vdq.planner.retry_slot_conflict
+                            and getattr(adder, "memt_continuation_conflict", False)
+                            and not self.enable_lora and not self.enable_hicache_storage
+                            and (self.chunked_req is not None or adder.new_chunked_req is not None)):
+                        # Native rejection cleanup is complete. The existing
+                        # candidates() generator excludes this RID for this
+                        # scan and preserves the session's earlier Commit.
+                        self.vdq.planner.counters["retry_slot_conflict"] += 1
+                        continue
                 break
 
+        if decision_trace is not None:
+            decision_trace.finish()
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+
+        # A preferred query may be refused by the native adder; never lose the
+        # paused commit continuation. Fall back to its normal chunk.
+        if deferred_chunk is not None and not adder.can_run_list:
+            self.chunked_req = adder.add_chunked_req(deferred_chunk)
+            deferred_chunk = None
+            if counters is not None:
+                counters["chunk_action_query_first_fallback"] += 1
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -3269,8 +3589,11 @@ class Scheduler(
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
 
-        if self.chunked_req is not None:
-            self.chunked_req.inflight_middle_chunks += 1
+        batch_chunked_req = (
+            self.chunked_req if self.chunked_req in can_run_set else None
+        )
+        if batch_chunked_req is not None:
+            batch_chunked_req.inflight_middle_chunks += 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
         record_queue_wait(getattr(self, "cost_tracker", None), can_run_list)
@@ -3284,11 +3607,11 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
         )
 
         new_batch.contains_last_prefill_chunk = (
-            self.chunked_req is None or len(can_run_list) != 1
+            batch_chunked_req is None or len(can_run_list) != 1
         )
 
         self.max_prefill_bs = max(self.max_prefill_bs, len(can_run_list))
@@ -3536,6 +3859,11 @@ class Scheduler(
             )
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
+        if self.vdq is not None and self.vdq.planner.decision_trace is not None:
+            self.vdq.planner.decision_trace.dispatch(
+                getattr(batch, "reqs", ()) or (), batch.forward_iter, batch.forward_mode.is_decode(),
+                extend_lens=getattr(batch, "extend_lens", None),
+            )
 
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.on_run_batch(batch)
@@ -3805,6 +4133,10 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        terminal = getattr(self, "terminal_delivery", None)
+        if terminal is not None:
+            result_entry = time.monotonic_ns()
+            result_reqs = tuple(getattr(batch, "reqs", ()) or ())
         record_forward(getattr(self, "cost_tracker", None), batch)
         self.update_cost_ledger()
         self.publish_load_snapshot(force=batch.forward_mode.is_extend())
@@ -3862,6 +4194,9 @@ class Scheduler(
             # Terminal native requests must stop owning a prepared memory
             # record, otherwise a later publish sees an active request.
             self.memory.on_step_finished(getattr(batch, "reqs", ()))
+            if terminal is not None:
+                terminal.batch_done(result_reqs, self.memory.runtime.worker_sessions.instances,
+                                    result_entry, time.monotonic_ns())
         if self.vdq is not None and self.vdq.pages is not None:
             self._vdq_pages([r for r in (*batch.reqs, *self.running_batch.reqs)
                              if not r.finished()])
@@ -4721,7 +5056,9 @@ class Scheduler(
         return SessionMemory(self, runtime)
 
     def dispatch_memory_control(self, recv_req: GetInternalStateReq):
-        from sglang.srt.memory.control import dispatch_control, routes_memory_control
+        from sglang.srt.memory.control import Control
+        dispatch_control = Control.dispatch_control
+        routes_memory_control = Control.routes_memory_control
 
         if not routes_memory_control(recv_req.rid):
             return None

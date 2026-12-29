@@ -1,7 +1,13 @@
 import unittest
-from fair265 import valid_length,band,classify
-from flow266 import state,gap_label
-from analyze261 import Axis
+from fair265 import Fair265
+valid_length = Fair265.valid_length
+band = Fair265.band
+classify = Fair265.classify
+from flow266 import Flow266
+state = Flow266.state
+gap_label = Flow266.gap_label
+from analyze261 import Analyze261
+Axis = Analyze261.Axis
 class Accounting(unittest.TestCase):
     def test_spans(self):
         self.assertEqual(valid_length(dict(input_tokens=118,cached_tokens=90)),28)

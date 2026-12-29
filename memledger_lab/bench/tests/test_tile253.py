@@ -1,6 +1,8 @@
 import unittest
-from action253 import Running
-from tile253 import pick
+from action253 import Action253
+Running = Action253.Running
+from tile253 import Tile253
+pick = Tile253.pick
 
 class Tile(unittest.TestCase):
     def plan(self,due=(),live=(),cost=lambda k:90+k*.08,legal=(128,256,512),n=1024):

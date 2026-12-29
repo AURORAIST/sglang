@@ -4,8 +4,14 @@ from pathlib import Path
 BENCH = Path(__file__).resolve().parents[1] / "bench" / "python"
 sys.path.insert(0, str(BENCH))
 
-from plots import FAIRNESS_FIELD, dominated
-from report import action_seconds, fairness_metrics, interference_metrics, slo_metrics
+from report import Plots
+FAIRNESS_FIELD = Plots.FAIRNESS_FIELD
+dominated = Plots.dominated
+from report import Report
+action_seconds = Report.action_seconds
+fairness_metrics = Report.fairness_metrics
+interference_metrics = Report.interference_metrics
+slo_metrics = Report.slo_metrics
 
 
 def query(tenant, *, ok=True, ttft=80.0, wait=20.0, gaps=None):
@@ -50,9 +56,11 @@ def test_slo_counts_failures_as_misses_and_uses_end_to_end_ttft():
 
 def test_slo_uses_each_requests_p95_gap():
     rows = [query("a", gaps=[10.0] * 19 + [100.0])]
-    assert slo_metrics(rows, 1.0, 120.0, 55.0)["slo_attainment_rate"] == 1.0
+    strict = slo_metrics(rows, 1.0, 120.0, 55.0)
+    assert strict["slo_gap_rule"] == "max" and strict["slo_attainment_rate"] == 0
+    assert slo_metrics(rows, 1.0, 120.0, 55.0, gap_rule="p95")["slo_attainment_rate"] == 1.0
     rows.append(query("a", gaps=[100.0]))
-    assert slo_metrics(rows, 1.0, 120.0, 55.0)["slo_attainment_rate"] == 0.5
+    assert slo_metrics(rows, 1.0, 120.0, 55.0, gap_rule="p95")["slo_attainment_rate"] == 0.5
 
 
 def test_fairness_keeps_tenant_count_and_worst_attainment_only():

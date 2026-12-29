@@ -18,13 +18,19 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import pipeline
-import runner
+from pipeline import Pipeline
+from runner import Runner as runner
+
+pipeline = Pipeline()
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from report import compare, summary
-from shadow_e5_lab import compare_e5
-from workload import read_rows
+from report import Report
+compare = Report.compare
+summary = Report.summary
+from shadow_lab import ShadowLab
+compare_e5 = ShadowLab.e5_compare
+from workload import Workload
+read_rows = Workload.read_rows
 
 
 class ShadowE5CompareTest(unittest.TestCase):
@@ -70,6 +76,63 @@ class ShadowE5CompareTest(unittest.TestCase):
         self.assertEqual(result["actual_warm_gpu_spent_ms"], 25)
         self.assertEqual(result["value_saved_ms"], -5)
         self.assertEqual(result["value_per_gpu_ms"], -0.2)
+
+
+class PaperScenarioMetricsTest(unittest.TestCase):
+    def test_w1_to_w5_scenario_mapping(self):
+        names = {key: Workload.scenario_spec(key)["name"] for key in ("W1", "W2", "W3", "W4", "W5")}
+        self.assertEqual(len(set(names.values())), 5)
+        self.assertEqual(Workload.scenario_spec("W3")["slot_fraction"], 0.375)
+        from types import SimpleNamespace
+        args = SimpleNamespace(scenario="W3", timeline=False, arrival="spread",
+                               sessions_per_day={"quiet": 16}, scenario_applied=False)
+        meta = Workload.apply_scenario(args, explicit={"arrival"})
+        self.assertEqual(meta["id"], "W3")
+        self.assertEqual(args.arrival, "spread")
+        self.assertTrue(args.timeline)
+        self.assertEqual(args.sessions_per_day["quiet"], 48)
+        self.assertTrue(args.scenario_applied)
+        argv = ["pipeline.py", "plan", "--trace", ".", "--out", ".",
+                "--scenario", "W4", "--delay-ms", "1234"]
+        with patch.object(sys, "argv", argv):
+            parsed = pipeline.arguments()
+        self.assertEqual(parsed.scenario_name, "delayed_commit_attack")
+        self.assertTrue(parsed.timeline)
+        self.assertEqual(parsed.delay_ms, 1234)
+        self.assertIn(parsed.scenario, {"W4"})
+
+    def test_report_paper_metrics_mapping(self):
+        records = [
+            dict(op="query", ok=True, group="quiet", tenant="quiet-00", session="s1",
+                 start_ms=0, first_token_ms=100, ttft_ms=100, gaps_ms=[10, 20, 600],
+                 output_tokens=4, coalesced=False, cached_tokens=8, input_tokens=10,
+                 recovered=False, resident_before=True, post_publish=True),
+            dict(op="query", ok=True, group="medium", tenant="medium-00", session="s2",
+                 start_ms=0, first_token_ms=200, ttft_ms=200, gaps_ms=[],
+                 output_tokens=1, coalesced=False, cached_tokens=4, input_tokens=8,
+                 recovered=True, resident_before=False, post_publish=False),
+        ]
+        groups = {"all": records, "quiet": [records[0]]}
+        counters = {"s1": {"kv_hits": 3, "kv_misses": 1, "kv_resets": 1}}
+        row = dict(kv_hit_rate=0.75, kv_resets=1, itl_p99_ms=None,
+                   gaps_over_400ms=1, qps=2.0, commit_tps=10.0,
+                   resident_ttft_p50_ms=100.0)
+        mapped = Report.paper_metrics(
+            "all", records, groups, counters, {}, 2.0,
+            {"scenario": "W1"}, row,
+        )
+        self.assertEqual(mapped["paper_scenario"], "W1")
+        self.assertEqual(mapped["paper_scenario_name"], "heterogeneous_saas")
+        self.assertEqual(mapped["paper_quiet_kv_hit_rate"], 0.75)
+        self.assertEqual(mapped["paper_victim_ttft_p50_ms"], 100.0)
+        self.assertEqual(mapped["paper_decode_stalls_400ms"], 1)
+        self.assertEqual(mapped["paper_decode_stalls_500ms"], 1)
+        self.assertEqual(mapped["paper_decode_stall_max_ms"], 600)
+        self.assertEqual(mapped["paper_post_publish_queries"], 1)
+        self.assertEqual(mapped["paper_post_publish_ttft_p50_ms"], 100.0)
+        self.assertEqual(mapped["paper_recovery_queries"], 1)
+        self.assertEqual(mapped["paper_phi_proxy_p95_ms"], 100.0)
+        self.assertEqual(mapped["paper_restore_cost_proxy_s"], 0.2)
 
 
 class ReplayTest(unittest.IsolatedAsyncioTestCase):

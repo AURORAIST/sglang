@@ -258,7 +258,7 @@ measure_shadow() {
         esac
         start_server "$log" MEMT_MAX_SESSIONS=6 "${envs[@]}"
         fresh "$dir"; mkdir -p "$dir"
-        "$PY" python/shadow_e5_lab.py --url "$URL" --label "$arm" --out "$dir" \
+        "$PY" python/shadow_lab.py e5 --url "$URL" --label "$arm" --out "$dir" \
             --model "$MODEL" --sessions "${SHADOW_SESSIONS:-3}" \
             --turns "${SHADOW_TURNS:-40}" --windows 0,400,1200
     done

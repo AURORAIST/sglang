@@ -1,4 +1,6 @@
-from branch235 import alternative,classify
+from branch235 import Branch235
+alternative = Branch235.alternative
+classify = Branch235.classify
 import pytest
 
 @pytest.mark.parametrize('slack,why,stable,strict,want',[

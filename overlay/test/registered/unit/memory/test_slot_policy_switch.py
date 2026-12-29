@@ -2,13 +2,12 @@
 
 import pytest
 
-from sglang.srt.memory.runtime.config import (
-    effective_resident_slots,
-    gpu_published_slots,
-    host_capacity_bytes,
-    lazy_slots_enabled,
-    slot_policy,
-)
+from sglang.srt.memory.runtime.config import Config
+effective_resident_slots = Config.effective_resident_slots
+gpu_published_slots = Config.gpu_published_slots
+host_capacity_bytes = Config.host_capacity_bytes
+lazy_slots_enabled = Config.lazy_slots_enabled
+slot_policy = Config.slot_policy
 
 
 def test_default_is_lazy(monkeypatch):
@@ -123,3 +122,38 @@ def test_gpu_state_budget_can_shrink_the_declared_resident_pool(monkeypatch):
 def test_absent_gpu_state_budget_keeps_the_declared_resident_pool(monkeypatch):
     monkeypatch.delenv("MEMT_MAX_GPU_STATE_BYTES", raising=False)
     assert effective_resident_slots(21, 40) == 21
+
+
+def test_gpu_state_autosize_grows_from_byte_budget(monkeypatch):
+    monkeypatch.setenv("MEMT_SLOT_POLICY", "lazy")
+    monkeypatch.setenv("MEMT_GPU_STATE_AUTOSIZE", "1")
+    monkeypatch.setenv("MEMT_MAX_GPU_STATE_BYTES", str(24 * 40))
+    assert effective_resident_slots(8, 40, max_sessions=40) == 24
+
+
+def test_gpu_state_autosize_is_capped_by_logical_sessions(monkeypatch):
+    monkeypatch.setenv("MEMT_SLOT_POLICY", "lazy")
+    monkeypatch.setenv("MEMT_GPU_STATE_AUTOSIZE", "1")
+    monkeypatch.setenv("MEMT_MAX_GPU_STATE_BYTES", str(100 * 40))
+    assert effective_resident_slots(8, 40, max_sessions=40) == 40
+
+
+def test_gpu_state_autosize_without_budget_keeps_declared_pool(monkeypatch):
+    monkeypatch.setenv("MEMT_SLOT_POLICY", "lazy")
+    monkeypatch.setenv("MEMT_GPU_STATE_AUTOSIZE", "1")
+    monkeypatch.delenv("MEMT_MAX_GPU_STATE_BYTES", raising=False)
+    assert effective_resident_slots(8, 40, max_sessions=40) == 8
+
+
+def test_gpu_state_autosize_requires_lazy_slot_policy(monkeypatch):
+    monkeypatch.setenv("MEMT_SLOT_POLICY", "baseline")
+    monkeypatch.setenv("MEMT_GPU_STATE_AUTOSIZE", "1")
+    with pytest.raises(ValueError, match="MEMT_GPU_STATE_AUTOSIZE"):
+        effective_resident_slots(8, 40, max_sessions=40)
+
+
+def test_gpu_state_autosize_rejects_invalid_value(monkeypatch):
+    monkeypatch.setenv("MEMT_SLOT_POLICY", "lazy")
+    monkeypatch.setenv("MEMT_GPU_STATE_AUTOSIZE", "yes")
+    with pytest.raises(ValueError, match="MEMT_GPU_STATE_AUTOSIZE"):
+        effective_resident_slots(8, 40, max_sessions=40)

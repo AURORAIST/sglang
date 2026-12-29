@@ -1,4 +1,5 @@
-from joint248 import window
+from joint248 import Joint248
+window = Joint248.window
 
 def test_prior_24_round_case():
     assert window(.12001,.01201,.120,2048,512,1,False)=='gap'

@@ -13,7 +13,9 @@ if os.environ.get("MEMT_OBSERVE_256"):
             cls=module.Scheduler
             loop=cls.event_loop_normal
             def observed(s,*a,**kw):
-                from probe256 import Recorder, observe
+                from probe256 import Probe256
+                Recorder = Probe256.Recorder
+                observe = Probe256.observe
                 rank=s.ps.tp_rank
                 r=Recorder(rank)
                 tick=r.record

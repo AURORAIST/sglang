@@ -1,6 +1,9 @@
 import unittest
-from owners266 import joint,slices
-from chain266 import parts
+from owners266 import Owners266
+joint = Owners266.joint
+slices = Owners266.slices
+from chain266 import Chain266
+parts = Chain266.parts
 class ReceiptTests(unittest.TestCase):
     def test_chain(self):
         self.assertEqual(parts(10,13,17,12),(2,1,4))

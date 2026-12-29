@@ -8,12 +8,14 @@ if os.environ.get('MEMT_TRACE264'):
         def exec_module(self,module):
             self.loader.exec_module(module)
             if module.__name__.endswith('.admission'):
-                from shape264 import attach
+                from shape264 import Shape264
+                attach = Shape264.attach
                 attach(module,Path(os.environ['MEMT_TRACE264']))
                 return
             loop=module.Scheduler.event_loop_normal
             def observe(s,*args,**kwargs):
-                from shape264 import install
+                from shape264 import Shape264
+                install = Shape264.install
                 install(s,Path(os.environ['MEMT_TRACE264']))
                 return loop(s,*args,**kwargs)
             module.Scheduler.event_loop_normal=observe

@@ -9,7 +9,9 @@ port=32621
 url=f'http://127.0.0.1:{port}'
 py=sys.executable
 sys.path.insert(0,str(Path(__file__).resolve().parent/'python'))
-from objective import good as meets, halves
+from workload import Objective
+meets = Objective.good
+halves = Objective.halves
 def save(path,data):
  tmp=path.with_suffix('.tmp')
  tmp.write_text(json.dumps(data,indent=2,ensure_ascii=False));tmp.replace(path)
